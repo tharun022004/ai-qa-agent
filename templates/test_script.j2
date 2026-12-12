@@ -1,0 +1,65 @@
+import os
+import re
+import pytest
+from pages.{{ pages[0].module_name }} import {{ pages[0].class_name }}
+{% for page in pages[1:] %}
+from pages.{{ page.module_name }} import {{ page.class_name }}
+{% endfor %}
+{% for component in components %}
+from components.{{ component.module_name }} import {{ component.class_name }}
+{% endfor %}
+
+
+def test_{{ test_name }}(driver):
+    pages = {
+{% for page in pages %}
+        {{ page.class_name|pyrepr }}: {{ page.class_name }}(driver),
+{% endfor %}
+    }
+    components = {
+{% for component in components %}
+        {{ component.class_name|pyrepr }}: {{ component.class_name }}(driver),
+{% endfor %}
+    }
+    driver.get({{ start_url|pyrepr }})
+{% for step in steps %}
+    target = components.get({{ step.component|pyrepr }}) or pages[{{ step.page|pyrepr }}]
+{% if step.action == "click" %}
+    target.click({{ step.locator_ref|pyrepr }})
+{% elif step.action == "fill" %}
+    secret_value = os.getenv({{ step.value_ref|pyrepr }})
+    assert secret_value is not None, "Missing required environment variable {{ step.value_ref }}"
+    target.fill({{ step.locator_ref|pyrepr }}, secret_value)
+{% elif step.action == "select" %}
+{% if step.value_ref %}
+    select_value = os.getenv({{ step.value_ref|pyrepr }})
+    assert select_value is not None, "Missing required environment variable {{ step.value_ref }}"
+{% else %}
+    select_value = {{ step.value|pyrepr }}
+{% endif %}
+    target.select({{ step.locator_ref|pyrepr }}, select_value)
+{% endif %}
+{% endfor %}
+{% for assertion in assertions %}
+    assertion_target = components.get({{ assertion.component|pyrepr }}) or pages[{{ assertion.page|pyrepr }}]
+{% if assertion.operator == "not_visible" %}
+    assert assertion_target.is_not_visible({{ assertion.locator_ref|pyrepr }})
+{% else %}
+    actual = assertion_target.assertion_value(
+        {{ (assertion.locator_ref or "")|pyrepr }},
+        {{ assertion.cmd|pyrepr }},
+        {{ assertion.attribute|pyrepr }},
+    )
+{% if assertion.operator == "equals" %}
+    assert str(actual) == {{ assertion.expected|pyrepr }}
+{% elif assertion.operator == "contains" %}
+    assert {{ assertion.expected|pyrepr }} in str(actual)
+{% elif assertion.operator == "gte" %}
+    assert float(actual) >= float({{ assertion.expected|pyrepr }})
+{% elif assertion.operator == "lte" %}
+    assert float(actual) <= float({{ assertion.expected|pyrepr }})
+{% elif assertion.operator == "regex" %}
+    assert re.search({{ assertion.expected|pyrepr }}, str(actual)) is not None
+{% endif %}
+{% endif %}
+{% endfor %}

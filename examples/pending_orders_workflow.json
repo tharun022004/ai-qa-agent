@@ -1,0 +1,17 @@
+{
+  "test_name": "verify_pending_orders_filter",
+  "start_url": "https://staging.example.com/login",
+  "steps": [
+    "Sign in with the configured QA account",
+    "Open the Orders dashboard",
+    "Filter orders by Pending status",
+    "Verify that pending orders are shown"
+  ],
+  "value_refs": [
+    "QA_EMAIL",
+    "QA_PASSWORD"
+  ],
+  "expected_assertions": [
+    "Pending order row is visible"
+  ]
+}

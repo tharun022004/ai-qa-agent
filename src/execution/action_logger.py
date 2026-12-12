@@ -44,6 +44,8 @@ class ActionLogger:
         verification_status: str = "passed",
         retry_count: int = 0,
         error_category: str | None = None,
+        value_ref: str | None = None,
+        value: str | None = None,
     ) -> VerifiedActionStep:
         step = VerifiedActionStep(
             step_id=step_id,
@@ -56,6 +58,8 @@ class ActionLogger:
             retry_count=retry_count,
             timestamp=datetime.now(timezone.utc),
             error_category=self.redactor.redact(error_category) if error_category else None,
+            value_ref=value_ref,
+            value=self.redactor.redact(value) if value is not None else None,
         )
         self.steps.append(step)
         return step
@@ -68,6 +72,10 @@ class ActionLogger:
             expected=self.redactor.redact(assertion["expected"]),
             actual=self.redactor.redact(assertion.get("actual")),
             passed=bool(assertion["passed"]),
+            locator_ref=assertion.get("locator_ref"),
+            locator=assertion.get("locator"),
+            page_url=self.redactor.redact(assertion.get("page_url")),
+            attribute=assertion.get("attribute"),
         )
         self.assertions.append(record)
         return record

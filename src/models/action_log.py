@@ -26,6 +26,8 @@ class VerifiedActionStep(BaseModel):
     retry_count: int = Field(default=0, ge=0)
     timestamp: datetime
     error_category: str | None = None
+    value_ref: str | None = None
+    value: str | None = None
 
 
 class AssertionRecord(BaseModel):
@@ -44,6 +46,10 @@ class AssertionRecord(BaseModel):
     expected: str | int | float
     actual: str | int | float | None = None
     passed: bool
+    locator_ref: str | None = None
+    locator: LocatorMetadata | None = None
+    page_url: str | None = None
+    attribute: str | None = None
 
 
 class TokenTelemetry(BaseModel):

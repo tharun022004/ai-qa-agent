@@ -1,0 +1,97 @@
+import ast
+from datetime import datetime, timezone
+
+import pytest
+
+from src.compiler.compiler import Compiler
+from src.compiler.ir_builder import IRBuildError, IRBuilder
+from src.compiler.validator import ValidationError, Validator
+from src.models.action_log import (
+    AssertionRecord,
+    LocatorMetadata,
+    VerifiedActionStep,
+    WorkflowExecutionLog,
+)
+
+
+def verified_log(status="COMPLETE", locator_value="//*[@id='pending']"):
+    locator = LocatorMetadata(
+        type="xpath",
+        value=locator_value,
+        stability_score="HIGH",
+        rule_tier=3,
+    )
+    step = VerifiedActionStep(
+        step_id=1,
+        snapshot_id="page_001",
+        page_url="http://127.0.0.1:8000/orders",
+        action="click",
+        locator=locator,
+        execution_status="success",
+        verification_status="passed",
+        timestamp=datetime.now(timezone.utc),
+        value_ref=None,
+    )
+    assertion = AssertionRecord(
+        step_id=1,
+        cmd="assert_text",
+        operator="contains",
+        expected="Pending",
+        actual="Pending order #1001",
+        passed=True,
+        locator=locator,
+        page_url=step.page_url,
+    )
+    return WorkflowExecutionLog(
+        execution_id="exec_compiler",
+        workflow_id="workflow_compiler",
+        test_name="pending orders",
+        status=status,
+        steps=[step],
+        assertions=[assertion],
+    )
+
+
+def test_ir_builder_rejects_incomplete_or_unverified_logs():
+    with pytest.raises(IRBuildError, match="COMPLETE"):
+        IRBuilder().build(verified_log(status="RUNNING"))
+
+    failed_log = verified_log()
+    failed_log.steps[0].verification_status = "failed"
+    with pytest.raises(IRBuildError, match="unresolved"):
+        IRBuilder().build(failed_log)
+
+    no_assertions = verified_log()
+    no_assertions.assertions = []
+    with pytest.raises(IRBuildError, match="assertions"):
+        IRBuilder().build(no_assertions)
+
+
+def test_xpath_quotes_are_escaped_in_generated_python(tmp_path):
+    xpath = "//*[@data-testid=concat('row', \"'\", 'pending')]"
+    ir = IRBuilder().build(verified_log(locator_value=xpath))
+    generated = Compiler().render(ir, tmp_path)
+
+    page_file = next(path for path in generated if path.name.endswith("_page.py"))
+    source = page_file.read_text(encoding="utf-8")
+    tree = ast.parse(source, filename=str(page_file))
+    assert xpath in {
+        node.value for node in ast.walk(tree) if isinstance(node, ast.Constant)
+    }
+
+
+def test_ast_import_allowlist_rejects_unsafe_import(tmp_path):
+    unsafe = tmp_path / "unsafe.py"
+    unsafe.write_text("import subprocess\n", encoding="utf-8")
+
+    validator = Validator()
+    with pytest.raises(ValidationError, match="Unapproved import"):
+        validator.validate_imports([unsafe])
+
+
+def test_compiler_renders_deterministically_without_llm(tmp_path):
+    ir = IRBuilder().build(verified_log())
+    paths = Compiler().render(ir, tmp_path / "generated")
+    assert paths
+    assert (tmp_path / "generated" / "workflow_ir.json").is_file()
+    assert not any("llm" in path.name.lower() for path in paths)

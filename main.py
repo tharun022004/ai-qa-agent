@@ -1,9 +1,128 @@
-"""Minimal CLI entry point for the Phase 1 scaffold."""
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import os
+import uuid
+from pathlib import Path
+
+from src.browser.locator_engine import LocatorEngine
+from src.browser.mcp_client import SeleniumMCPClient
+from src.browser.snapshot_manager import SnapshotManager
+from src.compiler.compiler import Compiler
+from src.compiler.ir_builder import IRBuilder
+from src.compiler.validator import Validator
+from src.execution.action_logger import ActionLogger
+from src.execution.completion_gate import CompletionGate
+from src.execution.policy_engine import PolicyEngine
+from src.execution.retry_manager import RetryManager
+from src.execution.verifier import Verifier
+from src.models.action_log import WorkflowExecutionLog
+from src.models.workflow import WorkflowInput
+from src.orchestration.llm_client import OpenAICompatibleLLMClient
+from src.orchestration.orchestrator import Orchestrator
 
 
-def main() -> None:
-    print("AI QA Agent scaffold")
+def _compile_log(
+    log_path: Path,
+    output_dir: Path,
+    workflow: WorkflowInput | None = None,
+) -> None:
+    execution_log = WorkflowExecutionLog.model_validate_json(
+        log_path.read_text(encoding="utf-8")
+    )
+    ir = IRBuilder().build(execution_log, workflow)
+    Compiler().render(ir, output_dir)
+    report = Validator().validate(ir, output_dir)
+    print(f"Compiled and validated suite in {output_dir}")
+    print(report.collection_output.strip())
+
+
+async def _run_workflow(args: argparse.Namespace) -> int:
+    workflow_path = Path(args.workflow)
+    workflow = WorkflowInput.model_validate_json(
+        workflow_path.read_text(encoding="utf-8")
+    )
+    execution_id = str(uuid.uuid4())
+    settings_output = Path(args.output)
+    log_path = Path(args.action_log)
+
+    policy = PolicyEngine()
+    snapshots = SnapshotManager()
+    locators = LocatorEngine()
+    browser = SeleniumMCPClient(
+        execution_id=execution_id,
+        locator_engine=locators,
+        snapshot_manager=snapshots,
+    )
+    verifier = Verifier(browser)
+    logger = ActionLogger(
+        execution_id=execution_id,
+        test_name=workflow.test_name,
+        output_path=log_path,
+        workflow_id=workflow.test_name,
+        redactor=policy.redactor,
+    )
+    llm_client = OpenAICompatibleLLMClient(
+        base_url=args.llm_base_url,
+        model=args.llm_model,
+        api_key=args.llm_api_key or os.getenv("OPENAI_API_KEY", "ollama"),
+    )
+    orchestrator = Orchestrator(
+        browser=browser,
+        snapshot_manager=snapshots,
+        locator_engine=locators,
+        policy_engine=policy,
+        verifier=verifier,
+        retry_manager=RetryManager(),
+        completion_gate=CompletionGate(),
+        action_logger=logger,
+        llm_client=llm_client,
+    )
+
+    log = await orchestrator.run(workflow)
+    print(f"Workflow status: {log.status}")
+    if log.status != "COMPLETE":
+        return 1
+    ir = IRBuilder().build(log, workflow)
+    Compiler().render(ir, settings_output)
+    report = Validator().validate(ir, settings_output)
+    print(f"Compiled and validated suite in {settings_output}")
+    print(report.collection_output.strip())
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Low-token AI QA automation generator")
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    run_parser = subparsers.add_parser("run", help="Run a workflow and compile its verified log")
+    run_parser.add_argument("workflow", help="WorkflowInput JSON file")
+    run_parser.add_argument("--output", default="output", help="Generated suite directory")
+    run_parser.add_argument("--action-log", default="logs/action_log.json")
+    run_parser.add_argument("--llm-base-url", default="http://localhost:11434/v1")
+    run_parser.add_argument("--llm-model", default="llama3")
+    run_parser.add_argument("--llm-api-key", default=None)
+    run_parser.set_defaults(handler=lambda args: asyncio.run(_run_workflow(args)))
+
+    compile_parser = subparsers.add_parser(
+        "compile",
+        help="Compile a verified action_log.json with zero LLM calls",
+    )
+    compile_parser.add_argument("action_log", help="Verified WorkflowExecutionLog JSON")
+    compile_parser.add_argument("--output", default="output", help="Generated suite directory")
+    compile_parser.set_defaults(
+        handler=lambda args: _compile_log(Path(args.action_log), Path(args.output))
+    )
+    return parser
+
+
+def main() -> int:
+    args = build_parser().parse_args()
+    result = args.handler(args)
+    return int(result or 0)
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

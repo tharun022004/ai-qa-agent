@@ -236,6 +236,8 @@ class SeleniumMCPClient:
         session: ClientSession | None = None,
         server_parameters: StdioServerParameters | None = None,
         execution_id: str | None = None,
+        locator_engine: LocatorEngine | None = None,
+        snapshot_manager: SnapshotManager | None = None,
     ) -> None:
         settings = load_settings()
         command = settings.mcp_server_command
@@ -251,8 +253,8 @@ class SeleniumMCPClient:
         self._active = False
         self.tool_schemas: dict[str, dict[str, Any]] = {}
         self.resource_uris: list[str] = []
-        self.locator_engine = LocatorEngine()
-        self.snapshot_manager = SnapshotManager()
+        self.locator_engine = locator_engine or LocatorEngine()
+        self.snapshot_manager = snapshot_manager or SnapshotManager()
 
     async def __aenter__(self) -> "SeleniumMCPClient":
         await self.connect()

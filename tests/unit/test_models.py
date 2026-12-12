@@ -217,6 +217,7 @@ def test_action_log_and_ir_contracts_validate():
 
     ir = TestWorkflowIR(
         test_name="verify_orders",
+        start_url="https://staging.example.com/orders",
         pages=["OrdersPage"],
         components=["OrdersFilterBar"],
         steps=[

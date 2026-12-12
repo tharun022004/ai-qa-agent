@@ -48,6 +48,7 @@ class Orchestrator:
         self._telemetry = TokenTelemetry()
         self._executed_step_ids: set[int] = set()
         self._passed_assertion_ids: set[int] = set()
+        self._assertion_count = 0
         self._unresolved_errors = False
         self._need_human = False
 
@@ -83,7 +84,7 @@ class Orchestrator:
         locator = self.snapshot_manager.lookup(snapshot_id, element_id)
         metadata = self.snapshot_manager.get_element_metadata(snapshot_id, element_id)
         result = await self.browser.execute_script(
-            "(function(){"
+            "return (function(){"
             f"const e=document.evaluate({locator.value!r},document,null,"
             "XPathResult.FIRST_ORDERED_NODE_TYPE,null).singleNodeValue;"
             "if(!e)return {count:0,visible:false,enabled:false,obstructed:false};"
@@ -93,10 +94,25 @@ class Orchestrator:
             "const enabled=!e.disabled&&e.getAttribute('aria-disabled')!== 'true';"
             "const top=pts[0];"
             "const unobstructed=!!top&&(top===e||e.contains(top)||top.contains(e));"
+            "let n=e.parentElement,context_container='';"
+            "while(n){if(n.matches('form,section,[role=dialog],[aria-modal=true],main,nav')){"
+            "context_container=n.tagName.toLowerCase()+(n.id?'#'+n.id:'');break;}n=n.parentElement;}"
+            "let role=e.getAttribute('role')||'';"
+            "if(!role){const tag=e.tagName.toLowerCase();"
+            "if(tag==='button')role='button';"
+            "else if(tag==='a'&&e.hasAttribute('href'))role='link';"
+            "else if(tag==='select')role='combobox';"
+            "else if(tag==='option')role='option';"
+            "else if(tag==='input'){const type=(e.getAttribute('type')||'text').toLowerCase();"
+            "role=type==='checkbox'?'checkbox':(type==='radio'?'radio':'textbox');}"
+            "else if(tag==='textarea'||e.isContentEditable)role='textbox';}"
+            "let name=e.getAttribute('aria-label')||'';"
+            "if(!name&&e.labels&&e.labels.length){name=Array.from(e.labels).map(x=>x.textContent.trim()).join(' ');}"
+            "if(!name)name=(e.textContent||'').trim().replace(/\\\\s+/g,' ').slice(0,200);"
             "return {count:1,visible,enabled,obstructed:!unobstructed,"
-            "unobstructed,tag:e.tagName.toLowerCase(),role:e.getAttribute('role')||'',"
-            "accessible_name:e.getAttribute('aria-label')||e.textContent.trim().replace(/\\\\s+/g,' ').slice(0,200),"
-            "context_container:''};})();"
+            "unobstructed,tag:e.tagName.toLowerCase(),role,"
+            "accessible_name:name,"
+            "context_container};})();"
         )
         live = result if isinstance(result, dict) else {}
         self.locator_engine.revalidate(locator, live, expected_semantics=metadata)
@@ -208,12 +224,16 @@ class Orchestrator:
                                 else:
                                     value = action_dict["value"]
                                 interaction_result = await self.browser.execute_script(
-                                    "(function(){"
-                                    "const e=document.evaluate(arguments[0],document,null,"
+                                    "return (function(xpath,value){"
+                                    "const e=document.evaluate(xpath,document,null,"
                                     "XPathResult.FIRST_ORDERED_NODE_TYPE,null).singleNodeValue;"
-                                    "if(!e)return false;e.value=arguments[1];"
+                                    "if(!e)return false;"
+                                    "if(e.tagName.toLowerCase()==='select'){"
+                                    "const option=Array.from(e.options).find(o=>o.value===value||o.textContent.trim()===value);"
+                                    "if(!option)return false;e.value=option.value;"
+                                    "}else{e.value=value;}"
                                     "e.dispatchEvent(new Event('change',{bubbles:true}));return true;"
-                                    "})();",
+                                    "})(arguments[0],arguments[1]);",
                                     [locator.value, value],
                                 )
                             else:
@@ -232,6 +252,12 @@ class Orchestrator:
                                     execution_status="success",
                                     verification_status="passed",
                                     retry_count=retry_count,
+                                    value_ref=action_dict.get("value_ref"),
+                                    value=(
+                                        action_dict.get("value")
+                                        if action_dict["cmd"] == "select"
+                                        else None
+                                    ),
                                 )
                             self._executed_step_ids.add(step_id)
                             break
@@ -275,13 +301,14 @@ class Orchestrator:
                     assertion_dict = assertion.model_dump()
                     cmd = assertion_dict["cmd"]
                     locator_value = None
+                    assertion_locator = None
                     element_id = assertion_dict.get("id")
                     if element_id is not None:
-                        locator = await self._pre_action_revalidate(
+                        assertion_locator = await self._pre_action_revalidate(
                             active_snapshot_id,
                             int(element_id),
                         )
-                        locator_value = locator.value
+                        locator_value = assertion_locator.value
 
                     assertion_record = {
                         "step_id": step_id,
@@ -290,10 +317,16 @@ class Orchestrator:
                         "by": "xpath",
                         "attribute": assertion_dict.get("attribute"),
                         "operator": assertion_dict.get("operator", "equals"),
-                        "expected": assertion_dict.get("expected"),
+                        "expected": assertion_dict.get(
+                            "expected",
+                            False if assertion_dict.get("operator") == "not_visible" else True
+                            if cmd == "assert_visible"
+                            else "",
+                        ),
                     }
                     result = await self.verifier.verify_assertion(assertion_record)
                     passed = result.passed
+                    self._assertion_count += 1
                     self.action_logger.record_assertion({
                         "step_id": step_id,
                         "cmd": cmd,
@@ -301,9 +334,13 @@ class Orchestrator:
                         "expected": assertion_record["expected"],
                         "actual": result.actual,
                         "passed": passed,
+                        "locator": assertion_locator,
+                        "attribute": assertion_dict.get("attribute"),
+                        "page_url": await self.browser.get_current_url(),
                     })
                     if passed:
-                        self._passed_assertion_ids.add(step_id)
+                        self._passed_assertion_ids.add(self._assertion_count)
+                        self._executed_step_ids.add(step_id)
                     else:
                         self._unresolved_errors = True
 
@@ -313,11 +350,7 @@ class Orchestrator:
                     required_step_ids=range(1, len(workflow.steps) + 1),
                     executed_step_ids=self._executed_step_ids,
                     required_assertion_ids=set(range(1, len(workflow.expected_assertions) + 1)),
-                    passed_assertion_ids=(
-                        set(range(1, len(workflow.expected_assertions) + 1))
-                        if len(workflow.expected_assertions) <= len(self._passed_assertion_ids)
-                        else set()
-                    ),
+                    passed_assertion_ids=self._passed_assertion_ids,
                     unresolved_errors=self._unresolved_errors,
                     need_human=self._need_human,
                 )
@@ -329,6 +362,11 @@ class Orchestrator:
                 if decision.status in {"FAIL", "NEED_HUMAN"}:
                     status = decision.status
                     break
+                self.snapshot_manager.invalidate_snapshot(
+                    active_snapshot_id,
+                    "new orchestration turn",
+                )
+                active_snapshot_id, payload, prompt_data = await self._refresh_snapshot()
 
             if status == "RUNNING":
                 status = "FAIL"

@@ -3,7 +3,7 @@ import re
 from collections.abc import Iterable
 from typing import Any, Literal, Mapping
 
-from config.settings import load_settings
+from config.settings import TrustedSettings, load_settings
 from src.models.llm_contract import LLMResponse
 
 
@@ -56,8 +56,12 @@ class SecretRedactor:
 
 
 class PolicyEngine:
-    def __init__(self, redactor: SecretRedactor | None = None) -> None:
-        self.settings = load_settings()
+    def __init__(
+        self,
+        redactor: SecretRedactor | None = None,
+        settings: TrustedSettings | None = None,
+    ) -> None:
+        self.settings = settings or load_settings()
         self.redactor = redactor or SecretRedactor()
 
     def validate_domain(self, url: str) -> str:
