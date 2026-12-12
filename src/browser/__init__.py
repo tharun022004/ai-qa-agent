@@ -14,6 +14,17 @@ from .snapshot_manager import (
     SnapshotManager,
     StaleSnapshotError,
 )
+from .mcp_client import (
+    AdapterError,
+    BrowserAdapter,
+    ElementClickInterceptedAdapterError,
+    MCPDisconnectedError,
+    NoSuchElementAdapterError,
+    SchemaValidationAdapterError,
+    SeleniumMCPClient,
+    StaleElementAdapterError,
+    TimeoutAdapterError,
+)
 
 __all__ = [
     "DuplicateLocatorError",
@@ -28,4 +39,13 @@ __all__ = [
     "SnapshotError",
     "SnapshotManager",
     "StaleSnapshotError",
+    "AdapterError",
+    "BrowserAdapter",
+    "ElementClickInterceptedAdapterError",
+    "MCPDisconnectedError",
+    "NoSuchElementAdapterError",
+    "SchemaValidationAdapterError",
+    "SeleniumMCPClient",
+    "StaleElementAdapterError",
+    "TimeoutAdapterError",
 ]
