@@ -57,6 +57,20 @@ def test_valid_llm_response_contract():
     assert len(response.assertions) == 1
 
 
+def test_llm_value_ref_schema_documents_environment_name_constraint():
+    schema = LLMResponse.model_json_schema()
+    pattern = r"^[A-Z][A-Z0-9_]*$"
+
+    assert schema["$defs"]["FillAction"]["properties"]["value_ref"]["pattern"] == pattern
+    assert schema["$defs"]["SelectAction"]["properties"]["value_ref"]["anyOf"][0]["pattern"] == pattern
+    with pytest.raises(ValidationError):
+        LLMResponse.model_validate({
+            "snapshot_id": "page_001",
+            "proposed_status": "CONTINUE",
+            "actions": [{"cmd": "fill", "id": 0, "value_ref": "qa_user"}],
+        })
+
+
 @pytest.mark.parametrize("status", ["DONE", "COMPLETE", "complete", "done"])
 def test_llm_response_rejects_unauthorized_status(status):
     with pytest.raises(ValidationError):

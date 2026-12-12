@@ -67,6 +67,7 @@ class WorkflowExecutionLog(BaseModel):
     execution_id: str = Field(min_length=1)
     test_name: str = Field(min_length=1)
     status: Literal["RUNNING", "COMPLETE", "FAIL", "NEED_HUMAN"]
+    start_url: str | None = None
     steps: list[VerifiedActionStep] = Field(default_factory=list)
     assertions: list[AssertionRecord] = Field(default_factory=list)
     token_telemetry: TokenTelemetry = Field(default_factory=TokenTelemetry)

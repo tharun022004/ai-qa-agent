@@ -142,6 +142,7 @@ class Orchestrator:
         status = "RUNNING"
         active_snapshot_id = ""
         try:
+            self.action_logger.set_start_url(workflow.start_url)
             self.policy_engine.validate_start_url(workflow.start_url)
             await self.browser.start_session(execution_id)
             await self.browser.navigate(workflow.start_url)
@@ -156,7 +157,13 @@ class Orchestrator:
                     current_url=await self.browser.get_current_url(),
                     history_summary=self._history_prompt(),
                 )
-                prompt = element_payload
+                allowed_refs = ", ".join(workflow.value_refs) or "none"
+                prompt = (
+                    f"{element_payload}\n"
+                    f"AUTHORIZED_VALUE_REFS: {allowed_refs}\n"
+                    "For fill or select actions, use only one of these exact names "
+                    "as value_ref. Never return the referenced secret value."
+                )
                 if "<html" in prompt.lower() or "//@" in prompt:
                     raise ValueError("XPath or raw HTML reached the LLM boundary")
 
@@ -167,7 +174,11 @@ class Orchestrator:
                     llm_calls=self._telemetry.llm_calls + 1,
                     retry_tokens=self._telemetry.retry_tokens,
                 )
-                self.policy_engine.validate_llm_response(response, active_snapshot_id)
+                self.policy_engine.validate_llm_response(
+                    response,
+                    active_snapshot_id,
+                    allowed_value_refs=workflow.value_refs,
+                )
 
                 step_id = turn + 1
                 for action in response.actions:

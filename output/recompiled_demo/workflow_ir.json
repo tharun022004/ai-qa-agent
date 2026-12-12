@@ -1,0 +1,143 @@
+{
+  "test_name": "local_portal_pending_orders",
+  "start_url": "http://127.0.0.1:8765/",
+  "preconditions": [],
+  "teardown": [
+    "quit_webdriver"
+  ],
+  "pages": [
+    "HomePage",
+    "OrdersPage"
+  ],
+  "components": [
+    "SharedUiComponent"
+  ],
+  "locators": [
+    {
+      "locator_ref": "element_1",
+      "page": "HomePage",
+      "component": "SharedUiComponent",
+      "type": "xpath",
+      "value": "//*[@id='username']"
+    },
+    {
+      "locator_ref": "element_2",
+      "page": "HomePage",
+      "component": "SharedUiComponent",
+      "type": "xpath",
+      "value": "//*[@id='password']"
+    },
+    {
+      "locator_ref": "element_3",
+      "page": "OrdersPage",
+      "component": "SharedUiComponent",
+      "type": "xpath",
+      "value": "//*[@data-testid='login-submit']"
+    },
+    {
+      "locator_ref": "element_4",
+      "page": "OrdersPage",
+      "component": "SharedUiComponent",
+      "type": "xpath",
+      "value": "//*[@id='status-filter']"
+    },
+    {
+      "locator_ref": "element_5",
+      "page": "OrdersPage",
+      "component": "SharedUiComponent",
+      "type": "xpath",
+      "value": "//*[@data-testid='pending-order-1001']"
+    },
+    {
+      "locator_ref": "element_6",
+      "page": "OrdersPage",
+      "component": "SharedUiComponent",
+      "type": "xpath",
+      "value": "//*[@data-testid='pending-order-1002']"
+    }
+  ],
+  "steps": [
+    {
+      "step_id": 1,
+      "page": "HomePage",
+      "component": "SharedUiComponent",
+      "action": "fill",
+      "locator_ref": "element_1",
+      "value_ref": "QA_PORTAL_USERNAME",
+      "value": null
+    },
+    {
+      "step_id": 1,
+      "page": "HomePage",
+      "component": "SharedUiComponent",
+      "action": "fill",
+      "locator_ref": "element_2",
+      "value_ref": "QA_PORTAL_PASSWORD",
+      "value": null
+    },
+    {
+      "step_id": 1,
+      "page": "OrdersPage",
+      "component": "SharedUiComponent",
+      "action": "click",
+      "locator_ref": "element_3",
+      "value_ref": null,
+      "value": null
+    },
+    {
+      "step_id": 3,
+      "page": "OrdersPage",
+      "component": "SharedUiComponent",
+      "action": "select",
+      "locator_ref": "element_4",
+      "value_ref": null,
+      "value": "Pending"
+    }
+  ],
+  "assertions": [
+    {
+      "step_id": 2,
+      "page": "OrdersPage",
+      "component": null,
+      "cmd": "assert_url",
+      "locator_ref": null,
+      "attribute": null,
+      "operator": "equals",
+      "expected": "http://127.0.0.1:8765/orders"
+    },
+    {
+      "step_id": 3,
+      "page": "OrdersPage",
+      "component": "SharedUiComponent",
+      "cmd": "assert_count",
+      "locator_ref": "element_5",
+      "attribute": null,
+      "operator": "gte",
+      "expected": 1
+    },
+    {
+      "step_id": 4,
+      "page": "OrdersPage",
+      "component": "SharedUiComponent",
+      "cmd": "assert_count",
+      "locator_ref": "element_5",
+      "attribute": null,
+      "operator": "gte",
+      "expected": 1
+    },
+    {
+      "step_id": 4,
+      "page": "OrdersPage",
+      "component": "SharedUiComponent",
+      "cmd": "assert_count",
+      "locator_ref": "element_6",
+      "attribute": null,
+      "operator": "gte",
+      "expected": 1
+    }
+  ],
+  "environment_secret_refs": [
+    "QA_PORTAL_PASSWORD",
+    "QA_PORTAL_USERNAME"
+  ]
+}

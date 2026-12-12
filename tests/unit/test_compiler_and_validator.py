@@ -47,6 +47,7 @@ def verified_log(status="COMPLETE", locator_value="//*[@id='pending']"):
         workflow_id="workflow_compiler",
         test_name="pending orders",
         status=status,
+        start_url="http://127.0.0.1:8000/orders",
         steps=[step],
         assertions=[assertion],
     )
@@ -65,6 +66,35 @@ def test_ir_builder_rejects_incomplete_or_unverified_logs():
     no_assertions.assertions = []
     with pytest.raises(IRBuildError, match="assertions"):
         IRBuilder().build(no_assertions)
+
+
+def test_log_round_trip_preserves_start_url_and_compiled_output(tmp_path):
+    log = verified_log()
+    log.start_url = "http://127.0.0.1:8765"
+    log.steps[0].page_url = "http://127.0.0.1:8765/"
+    serialized_log = WorkflowExecutionLog.model_validate_json(log.model_dump_json())
+
+    direct_ir = IRBuilder().build(log)
+    round_trip_ir = IRBuilder().build(serialized_log)
+
+    assert direct_ir.start_url == "http://127.0.0.1:8765"
+    assert round_trip_ir.start_url == direct_ir.start_url
+    assert round_trip_ir.model_dump_json() == direct_ir.model_dump_json()
+    direct_dir = tmp_path / "direct"
+    round_trip_dir = tmp_path / "round_trip"
+    Compiler().render(direct_ir, direct_dir)
+    Compiler().render(round_trip_ir, round_trip_dir)
+    direct_files = {
+        path.relative_to(direct_dir): path.read_bytes()
+        for path in direct_dir.rglob("*")
+        if path.is_file()
+    }
+    round_trip_files = {
+        path.relative_to(round_trip_dir): path.read_bytes()
+        for path in round_trip_dir.rglob("*")
+        if path.is_file()
+    }
+    assert direct_files == round_trip_files
 
 
 def test_xpath_quotes_are_escaped_in_generated_python(tmp_path):

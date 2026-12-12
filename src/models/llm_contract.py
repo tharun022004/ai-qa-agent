@@ -25,7 +25,7 @@ class ClickAction(StrictBaseModel):
 class FillAction(StrictBaseModel):
     cmd: Literal["fill"]
     id: int = Field(ge=0)
-    value_ref: str
+    value_ref: str = Field(pattern=ENV_NAME_PATTERN.pattern)
 
     @model_validator(mode="after")
     def validate_value_ref(self) -> "FillAction":
@@ -37,7 +37,7 @@ class FillAction(StrictBaseModel):
 class SelectAction(StrictBaseModel):
     cmd: Literal["select"]
     id: int = Field(ge=0)
-    value_ref: str | None = None
+    value_ref: str | None = Field(default=None, pattern=ENV_NAME_PATTERN.pattern)
     value: str | None = None
 
     @model_validator(mode="after")

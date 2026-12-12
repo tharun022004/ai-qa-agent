@@ -52,6 +52,22 @@ def test_prompt_injected_external_navigation_is_blocked():
         engine.validate_domain("javascript://evil.example.com")
 
 
+def test_llm_cannot_use_value_refs_outside_workflow_scope():
+    engine = PolicyEngine()
+    response = LLMResponse.model_validate({
+        "snapshot_id": "page_001",
+        "proposed_status": "CONTINUE",
+        "actions": [{"cmd": "fill", "id": 0, "value_ref": "OTHER_SECRET"}],
+    })
+
+    with pytest.raises(PromptInjectionError, match="not authorized"):
+        engine.validate_llm_response(
+            response,
+            "page_001",
+            allowed_value_refs=["QA_PORTAL_PASSWORD"],
+        )
+
+
 def test_secret_resolution_and_redaction():
     os.environ["PHASE4_TEST_SECRET"] = "s3cr3t-value"
     engine = PolicyEngine()
@@ -389,6 +405,7 @@ async def test_orchestrator_masks_xpaths_and_prunes_history(tmp_path):
         test_name="login",
         start_url="https://staging.example.com/login",
         steps=["Sign in"],
+        value_refs=["QA_PORTAL_USERNAME", "QA_PORTAL_PASSWORD"],
     )
 
     log = await orchestrator.run(workflow)
@@ -400,6 +417,11 @@ async def test_orchestrator_masks_xpaths_and_prunes_history(tmp_path):
     assert "normalize-space(" not in "\n".join(llm.prompts)
     assert "0|button|Sign In" in llm.prompts[0]
     assert "0|button|Sign In" in llm.prompts[1]
+    assert (
+        "AUTHORIZED_VALUE_REFS: QA_PORTAL_USERNAME, QA_PORTAL_PASSWORD"
+        in llm.prompts[0]
+    )
+    assert "Never return the referenced secret value." in llm.prompts[0]
     saved = json.loads((tmp_path / "action_log.json").read_text(encoding="utf-8"))
     assert saved["token_telemetry"]["llm_calls"] == 2
     assert saved["token_telemetry"]["input_tokens"] == 20

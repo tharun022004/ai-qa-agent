@@ -29,9 +29,13 @@ class ActionLogger:
         self.workflow_id = workflow_id
         self.output_path = Path(output_path)
         self.redactor = redactor or SecretRedactor()
+        self.start_url: str | None = None
         self.steps: list[VerifiedActionStep] = []
         self.assertions: list[AssertionRecord] = []
         self.token_telemetry = TokenTelemetry()
+
+    def set_start_url(self, start_url: str) -> None:
+        self.start_url = self.redactor.redact(start_url)
 
     def record_step(
         self,
@@ -91,6 +95,7 @@ class ActionLogger:
             execution_id=self.execution_id,
             test_name=self.test_name,
             status=status,
+            start_url=self.start_url,
             steps=self.steps,
             assertions=self.assertions,
             token_telemetry=self.token_telemetry,

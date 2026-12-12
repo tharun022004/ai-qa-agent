@@ -27,12 +27,11 @@ from src.orchestration.orchestrator import Orchestrator
 def _compile_log(
     log_path: Path,
     output_dir: Path,
-    workflow: WorkflowInput | None = None,
 ) -> None:
     execution_log = WorkflowExecutionLog.model_validate_json(
         log_path.read_text(encoding="utf-8")
     )
-    ir = IRBuilder().build(execution_log, workflow)
+    ir = IRBuilder().build(execution_log)
     Compiler().render(ir, output_dir)
     report = Validator().validate(ir, output_dir)
     print(f"Compiled and validated suite in {output_dir}")
@@ -68,6 +67,7 @@ async def _run_workflow(args: argparse.Namespace) -> int:
         base_url=args.llm_base_url,
         model=args.llm_model,
         api_key=args.llm_api_key or os.getenv("OPENAI_API_KEY", "ollama"),
+        redactor=policy.redactor,
     )
     orchestrator = Orchestrator(
         browser=browser,
@@ -85,7 +85,7 @@ async def _run_workflow(args: argparse.Namespace) -> int:
     print(f"Workflow status: {log.status}")
     if log.status != "COMPLETE":
         return 1
-    ir = IRBuilder().build(log, workflow)
+    ir = IRBuilder().build(log)
     Compiler().render(ir, settings_output)
     report = Validator().validate(ir, settings_output)
     print(f"Compiled and validated suite in {settings_output}")

@@ -145,15 +145,28 @@ class PolicyEngine:
         self,
         response: LLMResponse,
         allowed_snapshot_id: str,
+        allowed_value_refs: Iterable[str] | None = None,
     ) -> LLMResponse:
         if response.snapshot_id != allowed_snapshot_id:
             raise PolicyViolationError(
                 "LLM action snapshot_id is stale or mismatched"
             )
+        authorized_refs = (
+            set(allowed_value_refs) if allowed_value_refs is not None else None
+        )
         for action in response.actions:
             cmd = getattr(action, "cmd", None)
             if cmd not in AUTHORIZED_COMMANDS:
                 raise PromptInjectionError(f"Unauthorized LLM command: {cmd}")
+            value_ref = getattr(action, "value_ref", None)
+            if (
+                value_ref is not None
+                and authorized_refs is not None
+                and value_ref not in authorized_refs
+            ):
+                raise PromptInjectionError(
+                    "LLM action used a value_ref not authorized by workflow input"
+                )
         for assertion in response.assertions:
             cmd = getattr(assertion, "cmd", None)
             if cmd not in AUTHORIZED_COMMANDS:

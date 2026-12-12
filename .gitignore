@@ -1,7 +1,14 @@
-﻿.venv/
+# Virtual environment
+.venv/
+
+# Python cache files
 __pycache__/
-*.py[cod]
+*.pyc
+*.pyo
+*.pyd
+
+# Testing cache
 .pytest_cache/
+
+# Logs
 logs/
-output/
-.env

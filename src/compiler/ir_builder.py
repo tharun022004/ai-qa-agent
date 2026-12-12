@@ -54,7 +54,7 @@ class IRBuilder:
         if workflow and len(log.assertions) < len(workflow.expected_assertions):
             raise IRBuildError("Execution log is missing required workflow assertions")
 
-        start_url = workflow.start_url if workflow else log.steps[0].page_url
+        start_url = log.start_url or log.steps[0].page_url
         refs_from_workflow = workflow.value_refs if workflow else []
         locator_by_selector: dict[tuple[str, str, str], IRLocator] = {}
         page_by_step_id: dict[int, str] = {}

@@ -1,0 +1,18 @@
+{
+  "test_name": "local_portal_pending_orders",
+  "start_url": "http://127.0.0.1:8765",
+  "steps": [
+    "Sign in with the configured QA account",
+    "Open the Orders dashboard",
+    "Filter orders by Pending status",
+    "Verify that pending orders are shown"
+  ],
+  "value_refs": [
+    "QA_PORTAL_USERNAME",
+    "QA_PORTAL_PASSWORD"
+  ],
+  "expected_assertions": [
+    "Pending order button text contains Pending",
+    "URL contains /orders"
+  ]
+}
