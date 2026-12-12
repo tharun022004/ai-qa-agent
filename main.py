@@ -38,6 +38,17 @@ def _compile_log(
     print(report.collection_output.strip())
 
 
+def _parse_fallback_models(value: str | None) -> list[str] | None:
+    if not value:
+        return None
+    models = list(dict.fromkeys(
+        model.strip()
+        for model in value.split(",")
+        if model.strip()
+    ))
+    return models or None
+
+
 async def _run_workflow(args: argparse.Namespace) -> int:
     workflow_path = Path(args.workflow)
     workflow = WorkflowInput.model_validate_json(
@@ -68,6 +79,7 @@ async def _run_workflow(args: argparse.Namespace) -> int:
         model=args.llm_model,
         api_key=args.llm_api_key or os.getenv("OPENAI_API_KEY", "ollama"),
         redactor=policy.redactor,
+        fallback_models=_parse_fallback_models(args.llm_fallback_models),
     )
     orchestrator = Orchestrator(
         browser=browser,
@@ -104,6 +116,11 @@ def build_parser() -> argparse.ArgumentParser:
     run_parser.add_argument("--llm-base-url", default="http://localhost:11434/v1")
     run_parser.add_argument("--llm-model", default="llama3")
     run_parser.add_argument("--llm-api-key", default=None)
+    run_parser.add_argument(
+        "--llm-fallback-models",
+        default=None,
+        help="Comma-separated fallback model names",
+    )
     run_parser.set_defaults(handler=lambda args: asyncio.run(_run_workflow(args)))
 
     compile_parser = subparsers.add_parser(

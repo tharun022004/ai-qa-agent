@@ -1,0 +1,19 @@
+
+{
+  "test_name": "saucedemo_login_and_cart",
+  "start_url": "https://www.saucedemo.com",
+  "steps": [
+    "Sign in using the configured SauceDemo username and password",
+    "Add Sauce Labs Backpack to the cart",
+    "Open the shopping cart",
+    "Verify Sauce Labs Backpack is visible in the cart"
+  ],
+  "value_refs": [
+    "SAUCE_USERNAME",
+    "SAUCE_PASSWORD"
+  ],
+  "expected_assertions": [
+    "URL contains /cart.html",
+    "Page contains Sauce Labs Backpack"
+  ]
+}

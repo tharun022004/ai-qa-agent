@@ -1,9 +1,14 @@
 from __future__ import annotations
 
+import re
+from collections import Counter
 from collections.abc import Iterable, Mapping
 from typing import Any
 
 from src.models.action_log import LocatorMetadata
+
+MAX_LLM_ELEMENT_ROWS = 120
+LANDMARKS = {"header", "nav", "main", "footer"}
 
 
 class SnapshotError(RuntimeError):
@@ -65,6 +70,9 @@ class SnapshotManager:
                 "role": str(element.get("role", "")).lower(),
                 "accessible_name": str(element.get("accessible_name", "")).strip(),
                 "context_container": str(element.get("context_container", "")).strip(),
+                "item_context": str(element.get("item_context", "")).strip(),
+                "normalized_text": str(element.get("normalized_text") or "").strip(),
+                "landmark": str(element.get("landmark", "")).strip().lower(),
             }
 
         self._snapshots[snapshot_id] = {
@@ -111,6 +119,51 @@ class SnapshotManager:
                 f"Element id {element_id} is stale or not present in {snapshot_id}"
             )
         return dict(mapping[element_id])
+
+    def find_matching_element_id(
+        self,
+        snapshot_id: str,
+        original_metadata: Mapping[str, Any],
+    ) -> int | None:
+        snapshot = self.get_snapshot(snapshot_id)
+        mapping = snapshot["mapping"]
+        original_locator = original_metadata.get("locator")
+        if isinstance(original_locator, LocatorMetadata):
+            locator_value = original_locator.value
+        elif isinstance(original_locator, Mapping):
+            locator_value = original_locator.get("value")
+        else:
+            locator_value = None
+
+        if locator_value is not None:
+            locator_matches = [
+                element_id
+                for element_id, record in mapping.items()
+                if record["locator"].value == locator_value
+            ]
+            if len(locator_matches) == 1:
+                return locator_matches[0]
+
+        identity_fields = (
+            "tag",
+            "role",
+            "accessible_name",
+            "item_context",
+            "context_container",
+        )
+        original_identity = tuple(
+            str(original_metadata.get(field, "")).strip()
+            for field in identity_fields
+        )
+        identity_matches = [
+            element_id
+            for element_id, record in mapping.items()
+            if tuple(str(record.get(field, "")).strip() for field in identity_fields)
+            == original_identity
+        ]
+        if len(identity_matches) == 1:
+            return identity_matches[0]
+        return None
 
     def invalidate_snapshot(self, snapshot_id: str, reason: str) -> None:
         self._validate_snapshot_id(snapshot_id)
@@ -163,14 +216,118 @@ class SnapshotManager:
         if history_summary:
             lines.append(history_summary)
 
-        lines.extend([
-            "<<<UNTRUSTED_PAGE_ELEMENTS_START>>>",
-        ])
+        label_counts = Counter(
+            (
+                record["tag"] or "element",
+                record["label"].lower(),
+            )
+            for record in snapshot["mapping"].values()
+        )
+        entries: list[dict[str, Any]] = []
+        seen_elements: set[tuple[str, str, str, str, str]] = set()
+        goal_terms = set(re.findall(r"[a-z0-9]+", goal.lower()))
         for element_id in sorted(snapshot["mapping"]):
             record = snapshot["mapping"][element_id]
             tag = record["tag"] or "element"
-            label = record["label"].replace("|", " ").replace("\n", " ").strip()
-            lines.append(f"{element_id}|{tag}|{label}")
+            locator_value = record["locator"].value
+            identity = (
+                locator_value,
+                tag,
+                record["label"],
+                record["item_context"],
+                record["landmark"],
+            )
+            if identity in seen_elements:
+                continue
+            seen_elements.add(identity)
+            label = (
+                record["label"]
+                .replace("|", " ")
+                .replace("\r", " ")
+                .replace("\n", " ")
+                .strip()
+            )
+            item_context = (
+                record["item_context"]
+                .replace("|", " ")
+                .replace("\r", " ")
+                .replace("\n", " ")
+                .strip()
+            )
+            item_context = item_context[:60]
+            normalized_text = (
+                record["normalized_text"]
+                .replace("|", " ")
+                .replace("\r", " ")
+                .replace("\n", " ")
+                .strip()
+            )
+            if normalized_text and normalized_text != record["label"]:
+                visible_text = normalized_text[:80]
+                label = (
+                    f"{label} (visible text: {visible_text})"
+                    if label
+                    else visible_text
+                )
+            if (
+                item_context
+                and item_context != record["label"]
+                and (
+                    label_counts[(tag, record["label"].lower())] > 1
+                    or not record["label"]
+                )
+            ):
+                if label:
+                    label = f"{label} ({item_context})"
+                else:
+                    label = item_context
+            landmark = record["landmark"] if record["landmark"] in LANDMARKS else ""
+            if landmark:
+                label = f"{label} [{landmark}]" if label else f"[{landmark}]"
+            label = label[:160]
+            searchable_text = " ".join((
+                tag,
+                label,
+                record["accessible_name"],
+                record["item_context"],
+                record["normalized_text"],
+            )).lower()
+            entries.append({
+                "element_id": element_id,
+                "landmark": landmark,
+                "line": f"{element_id}|{tag}|{label}",
+                "relevance": sum(term in searchable_text for term in goal_terms),
+            })
+
+        selected_ids: set[int] = set()
+        for landmark in ("header", "nav", "main", "footer"):
+            landmark_entries = [
+                entry for entry in entries if entry["landmark"] == landmark
+            ]
+            if landmark_entries:
+                best = max(
+                    landmark_entries,
+                    key=lambda entry: (entry["relevance"], -entry["element_id"]),
+                )
+                selected_ids.add(best["element_id"])
+
+        ranked_entries = sorted(
+            entries,
+            key=lambda entry: (-entry["relevance"], entry["element_id"]),
+        )
+        for entry in ranked_entries:
+            if len(selected_ids) >= MAX_LLM_ELEMENT_ROWS:
+                break
+            selected_ids.add(entry["element_id"])
+
+        selected_entries = [
+            entry for entry in entries if entry["element_id"] in selected_ids
+        ]
+        omitted_count = len(snapshot["mapping"]) - len(selected_entries)
+        if omitted_count:
+            lines.append(f"ELEMENTS_OMITTED: {omitted_count}")
+        lines.append("<<<UNTRUSTED_PAGE_ELEMENTS_START>>>")
+        lines.extend(entry["line"] for entry in selected_entries)
         lines.append("<<<UNTRUSTED_PAGE_ELEMENTS_END>>>")
 
         payload = "\n".join(lines)

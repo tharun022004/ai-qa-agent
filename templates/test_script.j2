@@ -23,7 +23,11 @@ def test_{{ test_name }}(driver):
     }
     driver.get({{ start_url|pyrepr }})
 {% for step in steps %}
-    target = components.get({{ step.component|pyrepr }}) or pages[{{ step.page|pyrepr }}]
+{% if step.component %}
+    target = components[{{ step.component|pyrepr }}]
+{% else %}
+    target = pages[{{ step.page|pyrepr }}]
+{% endif %}
 {% if step.action == "click" %}
     target.click({{ step.locator_ref|pyrepr }})
 {% elif step.action == "fill" %}
@@ -41,7 +45,11 @@ def test_{{ test_name }}(driver):
 {% endif %}
 {% endfor %}
 {% for assertion in assertions %}
-    assertion_target = components.get({{ assertion.component|pyrepr }}) or pages[{{ assertion.page|pyrepr }}]
+{% if assertion.component %}
+    assertion_target = components[{{ assertion.component|pyrepr }}]
+{% else %}
+    assertion_target = pages[{{ assertion.page|pyrepr }}]
+{% endif %}
 {% if assertion.operator == "not_visible" %}
     assert assertion_target.is_not_visible({{ assertion.locator_ref|pyrepr }})
 {% else %}
@@ -50,7 +58,9 @@ def test_{{ test_name }}(driver):
         {{ assertion.cmd|pyrepr }},
         {{ assertion.attribute|pyrepr }},
     )
-{% if assertion.operator == "equals" %}
+{% if assertion.cmd == "assert_visible" and assertion.operator == "equals" %}
+    assert bool(actual) == bool({{ assertion.expected|pyrepr }})
+{% elif assertion.operator == "equals" %}
     assert str(actual) == {{ assertion.expected|pyrepr }}
 {% elif assertion.operator == "contains" %}
     assert {{ assertion.expected|pyrepr }} in str(actual)

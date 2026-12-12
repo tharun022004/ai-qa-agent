@@ -399,7 +399,11 @@ class SeleniumMCPClient:
                     "browser": "chrome",
                     "options": {
                         "headless": not headed,
-                        "arguments": ["--no-sandbox", "--disable-dev-shm-usage"],
+                        "arguments": [
+                            "--no-sandbox",
+                            "--disable-dev-shm-usage",
+                            "--window-size=1440,900",
+                        ],
                     },
                 },
             )

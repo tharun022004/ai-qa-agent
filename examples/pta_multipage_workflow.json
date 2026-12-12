@@ -1,0 +1,19 @@
+{
+  "test_name": "pta_multipage_link_navigation",
+  "start_url": "https://practicetestautomation.com/",
+  "steps": [
+    "Click the Practice link in the navigation menu",
+    "Click the Test Login Page link",
+    "Sign in using the configured username and password and click Submit",
+    "Verify the logged-in confirmation is displayed, then click the Courses link in the navigation menu",
+    "Verify the browser navigated to the Courses page"
+  ],
+  "value_refs": [
+    "PTA_USERNAME",
+    "PTA_PASSWORD"
+  ],
+  "expected_assertions": [
+    "URL contains /courses/",
+    "Page contains Courses"
+  ]
+}

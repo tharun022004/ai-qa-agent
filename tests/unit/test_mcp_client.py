@@ -112,6 +112,25 @@ async def test_structured_no_such_element_error_mapping():
         await client.click("id", "missing")
 
 
+@pytest.mark.asyncio
+async def test_start_browser_uses_desktop_window_size():
+    session = mock_session()
+    session.call_tool.return_value = result("ok")
+    client = SeleniumMCPClient(session=session)
+
+    await client.start_session("exec_desktop_viewport", headed=False)
+
+    tool_name, arguments = session.call_tool.call_args_list[0].args
+    assert tool_name == "start_browser"
+    assert arguments["options"]["arguments"] == [
+        "--no-sandbox",
+        "--disable-dev-shm-usage",
+        "--window-size=1440,900",
+    ]
+
+    await client.close_session()
+
+
 @pytest.mark.parametrize(
     "text,error_type",
     [

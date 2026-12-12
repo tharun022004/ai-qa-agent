@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 from typing import Any
 
-from src.browser.locator_engine import LocatorEngine
+from src.browser.locator_engine import LocatorEngine, LocatorValidationError
 from src.browser.snapshot_manager import SnapshotManager
 from src.execution.action_logger import ActionLogger
 from src.execution.completion_gate import CompletionGate
@@ -57,6 +57,21 @@ class Orchestrator:
             return ""
         return "\n".join(f"- {item}" for item in self._history[-5:])
 
+    @staticmethod
+    def _assertion_operator_and_expected(
+        assertion: dict[str, Any],
+    ) -> tuple[str, Any]:
+        operator = assertion.get("operator") or "equals"
+        expected = assertion.get("expected")
+        if expected is None:
+            if operator == "not_visible":
+                expected = False
+            elif assertion.get("cmd") == "assert_visible":
+                expected = True
+            else:
+                expected = ""
+        return operator, expected
+
     async def _refresh_snapshot(self) -> tuple[str, dict[str, Any], dict[str, Any]]:
         result = await self.browser.extract_dom_snapshot()
         if isinstance(result, tuple):
@@ -76,6 +91,22 @@ class Orchestrator:
         except (TypeError, ValueError):
             return 0
 
+    async def _refresh_if_mutated(
+        self,
+        snapshot_id: str,
+    ) -> tuple[str, bool]:
+        mutation_version = await self._live_mutation_version()
+        snapshot = self.snapshot_manager.get_snapshot(snapshot_id)
+        if mutation_version == snapshot["mutation_version"]:
+            return snapshot_id, False
+
+        self.snapshot_manager.invalidate_snapshot(
+            snapshot_id,
+            "significant DOM mutation",
+        )
+        refreshed_snapshot_id, _, _ = await self._refresh_snapshot()
+        return refreshed_snapshot_id, True
+
     async def _pre_action_revalidate(
         self,
         snapshot_id: str,
@@ -87,13 +118,29 @@ class Orchestrator:
             "return (function(){"
             f"const e=document.evaluate({locator.value!r},document,null,"
             "XPathResult.FIRST_ORDERED_NODE_TYPE,null).singleNodeValue;"
-            "if(!e)return {count:0,visible:false,enabled:false,obstructed:false};"
+            "if(!e)return {count:0,visible:false,enabled:false,obstructed:false,"
+            "unobstructed:false,obstruction_reason:'Element is no longer present'};"
+            "const initial=e.getBoundingClientRect();"
+            "const initialX=initial.left+initial.width/2;"
+            "const initialY=initial.top+initial.height/2;"
+            "if(initialX<0||initialY<0||initialX>=window.innerWidth||"
+            "initialY>=window.innerHeight){"
+            "e.scrollIntoView({block:'center',inline:'center',behavior:'instant'});}"
             "const r=e.getBoundingClientRect();"
-            "const pts=document.elementsFromPoint(r.left+r.width/2,r.top+r.height/2);"
+            "const x=r.left+r.width/2,y=r.top+r.height/2;"
+            "const inViewport=x>=0&&y>=0&&x<window.innerWidth&&y<window.innerHeight;"
+            "const top=inViewport?document.elementFromPoint(x,y):null;"
             "const visible=!!r.width&&!!r.height&&getComputedStyle(e).visibility!=='hidden';"
             "const enabled=!e.disabled&&e.getAttribute('aria-disabled')!== 'true';"
-            "const top=pts[0];"
-            "const unobstructed=!!top&&(top===e||e.contains(top)||top.contains(e));"
+            "const unobstructed=inViewport&&!!top&&"
+            "(top===e||e.contains(top)||top.contains(e));"
+            "let obstruction_reason='';"
+            "if(!inViewport){obstruction_reason='Element click point is outside viewport';}"
+            "else if(!top){obstruction_reason='No element found at target click point';}"
+            "else if(!unobstructed){let d=top.tagName.toLowerCase();"
+            "if(top.id)d+='#'+top.id;"
+            "if(top.classList&&top.classList.length)d+='.'+Array.from(top.classList).join('.');"
+            "obstruction_reason='Obstructed by '+d;}"
             "let n=e.parentElement,context_container='';"
             "while(n){if(n.matches('form,section,[role=dialog],[aria-modal=true],main,nav')){"
             "context_container=n.tagName.toLowerCase()+(n.id?'#'+n.id:'');break;}n=n.parentElement;}"
@@ -110,7 +157,7 @@ class Orchestrator:
             "if(!name&&e.labels&&e.labels.length){name=Array.from(e.labels).map(x=>x.textContent.trim()).join(' ');}"
             "if(!name)name=(e.textContent||'').trim().replace(/\\\\s+/g,' ').slice(0,200);"
             "return {count:1,visible,enabled,obstructed:!unobstructed,"
-            "unobstructed,tag:e.tagName.toLowerCase(),role,"
+            "unobstructed,obstruction_reason,tag:e.tagName.toLowerCase(),role,"
             "accessible_name:name,"
             "context_container};})();"
         )
@@ -118,9 +165,71 @@ class Orchestrator:
         self.locator_engine.revalidate(locator, live, expected_semantics=metadata)
         return locator
 
+    async def _record_pre_action_validation_failure(
+        self,
+        step_id: int,
+        snapshot_id: str,
+        locator: LocatorMetadata,
+        error: LocatorValidationError,
+        action: str | None = None,
+        assertion: dict[str, Any] | None = None,
+    ) -> None:
+        page_url = self.snapshot_manager.get_snapshot(snapshot_id).get("current_url", "")
+        error_reason = str(error)
+        if action is not None:
+            self.action_logger.record_step(
+                step_id=step_id,
+                snapshot_id=snapshot_id,
+                page_url=page_url,
+                action=action,
+                locator=locator,
+                execution_status="skipped",
+                verification_status="not_checked",
+                error_category=type(error).__name__,
+                error_reason=error_reason,
+            )
+        elif assertion is not None:
+            self._assertion_count += 1
+            operator, expected = self._assertion_operator_and_expected(assertion)
+            self.action_logger.record_assertion({
+                "step_id": step_id,
+                "cmd": assertion["cmd"],
+                "operator": operator,
+                "expected": expected,
+                "actual": None,
+                "passed": False,
+                "locator": locator,
+                "attribute": assertion.get("attribute"),
+                "page_url": page_url,
+                "error_reason": error_reason,
+            })
+        self._unresolved_errors = True
+        self._need_human = True
+
     async def _after_transition_validate(self) -> None:
         current_url = await self.browser.get_current_url()
         self.policy_engine.validate_domain(current_url)
+
+    async def _wait_for_page_settle(
+        self,
+        timeout_seconds: float = 5.0,
+        poll_seconds: float = 0.2,
+    ) -> None:
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout_seconds
+        while True:
+            try:
+                ready_state = await self.browser.execute_script(
+                    "return document.readyState;"
+                )
+            except (AttributeError, NotImplementedError):
+                return
+            if not isinstance(ready_state, str) or ready_state.lower() == "complete":
+                return
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                return
+            await asyncio.sleep(min(poll_seconds, remaining))
 
     async def _propose(
         self,
@@ -147,13 +256,16 @@ class Orchestrator:
             await self.browser.start_session(execution_id)
             await self.browser.navigate(workflow.start_url)
             await self._after_transition_validate()
+            await self._wait_for_page_settle()
+            await self._after_transition_validate()
 
             active_snapshot_id, payload, prompt_data = await self._refresh_snapshot()
+            workflow_step_index = 0
 
             for turn in range(self.max_turns):
                 element_payload = self.snapshot_manager.format_llm_payload(
                     active_snapshot_id,
-                    goal=workflow.steps[min(turn, len(workflow.steps) - 1)],
+                    goal=workflow.steps[workflow_step_index],
                     current_url=await self.browser.get_current_url(),
                     history_summary=self._history_prompt(),
                 )
@@ -180,38 +292,96 @@ class Orchestrator:
                     allowed_value_refs=workflow.value_refs,
                 )
 
-                step_id = turn + 1
+                turn_snapshot_id = active_snapshot_id
+                planned_targets: dict[int, dict[str, Any]] = {}
+                for planned_action in (*response.actions, *response.assertions):
+                    planned_element_id = getattr(planned_action, "id", None)
+                    if (
+                        planned_element_id is not None
+                        and int(planned_element_id) not in planned_targets
+                    ):
+                        planned_targets[int(planned_element_id)] = (
+                            self.snapshot_manager.get_element_metadata(
+                                turn_snapshot_id,
+                                int(planned_element_id),
+                            )
+                        )
+
+                step_id = workflow_step_index + 1
+                replan_reason: str | None = None
                 for action in response.actions:
                     action_dict = action.model_dump()
-                    element_id = int(action_dict["id"]) if "id" in action_dict else -1
+                    planned_element_id = (
+                        int(action_dict["id"]) if "id" in action_dict else -1
+                    )
+                    element_id = planned_element_id
                     metadata = None
                     locator = None
                     if element_id >= 0:
+                        original_metadata = planned_targets[planned_element_id]
+                        if active_snapshot_id != turn_snapshot_id:
+                            element_id = self.snapshot_manager.find_matching_element_id(
+                                active_snapshot_id,
+                                original_metadata,
+                            )
+                            if element_id is None:
+                                replan_reason = (
+                                    f"Action target {planned_element_id} no longer "
+                                    "matches uniquely after the DOM changed"
+                                )
+                                break
                         metadata = self.snapshot_manager.get_element_metadata(
                             active_snapshot_id,
                             element_id,
                         )
-                        mutation_version = await self._live_mutation_version()
-                        snapshot = self.snapshot_manager.get_snapshot(active_snapshot_id)
-                        if mutation_version != snapshot["mutation_version"]:
-                            self.snapshot_manager.invalidate_snapshot(
+                        active_snapshot_id, refreshed = await self._refresh_if_mutated(
+                            active_snapshot_id,
+                        )
+                        if refreshed:
+                            element_id = self.snapshot_manager.find_matching_element_id(
                                 active_snapshot_id,
-                                "significant DOM mutation",
+                                original_metadata,
                             )
-                            active_snapshot_id, payload, prompt_data = await self._refresh_snapshot()
+                            if element_id is None:
+                                replan_reason = (
+                                    f"Action target {planned_element_id} no longer "
+                                    "matches uniquely after the DOM changed"
+                                )
+                                break
                             metadata = self.snapshot_manager.get_element_metadata(
                                 active_snapshot_id,
                                 element_id,
                             )
-                        locator = await self._pre_action_revalidate(
+                        locator = self.snapshot_manager.lookup(
                             active_snapshot_id,
                             element_id,
                         )
+                        try:
+                            locator = await self._pre_action_revalidate(
+                                active_snapshot_id,
+                                element_id,
+                            )
+                        except LocatorValidationError as exc:
+                            await self._record_pre_action_validation_failure(
+                                step_id,
+                                active_snapshot_id,
+                                locator,
+                                exc,
+                                action=action_dict["cmd"],
+                            )
+                            status = "NEED_HUMAN"
+                            break
 
                     risk = self.policy_engine.classify_action(action_dict, metadata)
                     retry_count = 0
                     while True:
+                        action_snapshot_id = active_snapshot_id
+                        action_page_url = self.snapshot_manager.get_snapshot(
+                            action_snapshot_id
+                        ).get("current_url", "")
+                        navigation_refreshed = False
                         try:
+                            action_page_url = await self.browser.get_current_url()
                             cmd = action_dict["cmd"]
                             if cmd == "click":
                                 interaction_result = await self.browser.click(
@@ -250,14 +420,28 @@ class Orchestrator:
                             else:
                                 interaction_result = "Assertion handled separately"
 
+                            destination_url = await self.browser.get_current_url()
+                            if destination_url != action_page_url:
+                                self.policy_engine.validate_domain(destination_url)
+                                await self._wait_for_page_settle()
+                                await self._after_transition_validate()
+                                self.snapshot_manager.invalidate_snapshot(
+                                    action_snapshot_id,
+                                    "navigation",
+                                )
+                                active_snapshot_id, payload, prompt_data = (
+                                    await self._refresh_snapshot()
+                                )
+                                navigation_refreshed = True
+
                             execution = await self.verifier.verify_execution(interaction_result)
                             if not execution.passed:
                                 raise RuntimeError(execution.reason)
                             if locator is not None:
                                 self.action_logger.record_step(
                                     step_id=step_id,
-                                    snapshot_id=active_snapshot_id,
-                                    page_url=await self.browser.get_current_url(),
+                                    snapshot_id=action_snapshot_id,
+                                    page_url=action_page_url,
                                     action=cmd,
                                     locator=locator,
                                     execution_status="success",
@@ -273,6 +457,19 @@ class Orchestrator:
                             self._executed_step_ids.add(step_id)
                             break
                         except Exception as exc:
+                            if not navigation_refreshed:
+                                destination_url = await self.browser.get_current_url()
+                                if destination_url != action_page_url:
+                                    self.policy_engine.validate_domain(destination_url)
+                                    await self._wait_for_page_settle()
+                                    await self._after_transition_validate()
+                                    self.snapshot_manager.invalidate_snapshot(
+                                        action_snapshot_id,
+                                        "navigation",
+                                    )
+                                    active_snapshot_id, payload, prompt_data = (
+                                        await self._refresh_snapshot()
+                                    )
                             dispatch_state = "never_dispatched" if retry_count == 0 else "confirmed_failed"
                             category = self.retry_manager.classify_error(exc)
                             decision = self.retry_manager.decide(
@@ -290,6 +487,39 @@ class Orchestrator:
                                     "retry DOM refresh",
                                 )
                                 active_snapshot_id, payload, prompt_data = await self._refresh_snapshot()
+                                element_id = self.snapshot_manager.find_matching_element_id(
+                                    active_snapshot_id,
+                                    planned_targets[planned_element_id],
+                                )
+                                if element_id is None:
+                                    replan_reason = (
+                                        f"Action target {planned_element_id} no longer "
+                                        "matches uniquely after the DOM changed"
+                                    )
+                                    break
+                                metadata = self.snapshot_manager.get_element_metadata(
+                                    active_snapshot_id,
+                                    element_id,
+                                )
+                                locator = self.snapshot_manager.lookup(
+                                    active_snapshot_id,
+                                    element_id,
+                                )
+                                try:
+                                    locator = await self._pre_action_revalidate(
+                                        active_snapshot_id,
+                                        element_id,
+                                    )
+                                except LocatorValidationError as validation_error:
+                                    await self._record_pre_action_validation_failure(
+                                        step_id,
+                                        active_snapshot_id,
+                                        locator,
+                                        validation_error,
+                                        action=action_dict["cmd"],
+                                    )
+                                    status = "NEED_HUMAN"
+                                    break
                                 continue
                             self._unresolved_errors = True
                             if decision.escalation == "NEED_HUMAN":
@@ -297,8 +527,8 @@ class Orchestrator:
                             if locator is not None:
                                 self.action_logger.record_step(
                                     step_id=step_id,
-                                    snapshot_id=active_snapshot_id,
-                                    page_url=await self.browser.get_current_url(),
+                                    snapshot_id=action_snapshot_id,
+                                    page_url=action_page_url,
                                     action=action_dict["cmd"],
                                     locator=locator,
                                     execution_status="failure",
@@ -307,18 +537,65 @@ class Orchestrator:
                                     error_category=category.value,
                                 )
                             break
+                    if status == "NEED_HUMAN" or replan_reason is not None:
+                        break
+
+                if status == "NEED_HUMAN":
+                    break
+                if replan_reason is not None:
+                    self._history = [
+                        f"Turn {turn + 1}: {replan_reason}; re-plan against "
+                        f"the refreshed snapshot {active_snapshot_id}."
+                    ]
+                    if turn + 1 >= self.max_turns:
+                        status = "NEED_HUMAN"
+                        self._need_human = True
+                        break
+                    continue
 
                 for assertion_index, assertion in enumerate(response.assertions, start=1):
                     assertion_dict = assertion.model_dump()
                     cmd = assertion_dict["cmd"]
                     locator_value = None
                     assertion_locator = None
-                    element_id = assertion_dict.get("id")
-                    if element_id is not None:
-                        assertion_locator = await self._pre_action_revalidate(
+                    planned_element_id = assertion_dict.get("id")
+                    active_snapshot_id, refreshed = await self._refresh_if_mutated(
+                        active_snapshot_id,
+                    )
+                    if planned_element_id is not None:
+                        planned_element_id = int(planned_element_id)
+                        original_metadata = planned_targets[planned_element_id]
+                        element_id = planned_element_id
+                        if active_snapshot_id != turn_snapshot_id or refreshed:
+                            element_id = self.snapshot_manager.find_matching_element_id(
+                                active_snapshot_id,
+                                original_metadata,
+                            )
+                            if element_id is None:
+                                replan_reason = (
+                                    f"Assertion target {planned_element_id} no longer "
+                                    "matches uniquely after the DOM changed"
+                                )
+                                break
+                        assertion_locator = self.snapshot_manager.lookup(
                             active_snapshot_id,
-                            int(element_id),
+                            element_id,
                         )
+                        try:
+                            assertion_locator = await self._pre_action_revalidate(
+                                active_snapshot_id,
+                                element_id,
+                            )
+                        except LocatorValidationError as exc:
+                            await self._record_pre_action_validation_failure(
+                                step_id,
+                                active_snapshot_id,
+                                assertion_locator,
+                                exc,
+                                assertion=assertion_dict,
+                            )
+                            status = "NEED_HUMAN"
+                            break
                         locator_value = assertion_locator.value
 
                     assertion_record = {
@@ -327,14 +604,12 @@ class Orchestrator:
                         "locator": locator_value,
                         "by": "xpath",
                         "attribute": assertion_dict.get("attribute"),
-                        "operator": assertion_dict.get("operator", "equals"),
-                        "expected": assertion_dict.get(
-                            "expected",
-                            False if assertion_dict.get("operator") == "not_visible" else True
-                            if cmd == "assert_visible"
-                            else "",
-                        ),
                     }
+                    operator, expected = self._assertion_operator_and_expected(
+                        assertion_dict
+                    )
+                    assertion_record["operator"] = operator
+                    assertion_record["expected"] = expected
                     result = await self.verifier.verify_assertion(assertion_record)
                     passed = result.passed
                     self._assertion_count += 1
@@ -354,6 +629,19 @@ class Orchestrator:
                         self._executed_step_ids.add(step_id)
                     else:
                         self._unresolved_errors = True
+
+                if status == "NEED_HUMAN":
+                    break
+                if replan_reason is not None:
+                    self._history = [
+                        f"Turn {turn + 1}: {replan_reason}; re-plan against "
+                        f"the refreshed snapshot {active_snapshot_id}."
+                    ]
+                    if turn + 1 >= self.max_turns:
+                        status = "NEED_HUMAN"
+                        self._need_human = True
+                        break
+                    continue
 
                 await self._after_transition_validate()
                 decision = self.completion_gate.evaluate(
@@ -378,9 +666,17 @@ class Orchestrator:
                     "new orchestration turn",
                 )
                 active_snapshot_id, payload, prompt_data = await self._refresh_snapshot()
+                workflow_step_index = min(
+                    workflow_step_index + 1,
+                    len(workflow.steps) - 1,
+                )
 
             if status == "RUNNING":
                 status = "FAIL"
+        except Exception:
+            if status == "RUNNING":
+                status = "FAIL"
+            raise
         finally:
             self.action_logger.update_telemetry(self._telemetry)
             self.action_logger.save(status)

@@ -110,6 +110,109 @@ def test_xpath_quotes_are_escaped_in_generated_python(tmp_path):
     }
 
 
+def test_generated_assertions_handle_visible_url_and_text_defaults(tmp_path):
+    log = verified_log()
+    locator = log.assertions[0].locator
+    page_url = log.start_url
+    log.assertions = [
+        AssertionRecord(
+            step_id=1,
+            cmd="assert_visible",
+            operator="equals",
+            expected=True,
+            actual=True,
+            passed=True,
+            locator=locator,
+            page_url=page_url,
+        ),
+        AssertionRecord(
+            step_id=1,
+            cmd="assert_url",
+            operator="equals",
+            expected=page_url,
+            actual=page_url,
+            passed=True,
+            page_url=page_url,
+        ),
+        AssertionRecord(
+            step_id=1,
+            cmd="assert_text",
+            operator="equals",
+            expected="Pending order #1001",
+            actual="Pending order #1001",
+            passed=True,
+            locator=locator,
+            page_url=page_url,
+        ),
+    ]
+
+    ir = IRBuilder().build(log)
+    output = tmp_path / "assertions"
+    Compiler().render(ir, output)
+    report = Validator().validate(ir, output)
+    generated_test = next((output / "tests").glob("test_*.py")).read_text(
+        encoding="utf-8"
+    )
+
+    assert report.collected is True
+    assert "assert bool(actual) == bool(1)" in generated_test
+    assert f"assert str(actual) == {page_url!r}" in generated_test
+    assert "assert str(actual) == 'Pending order #1001'" in generated_test
+
+
+def test_page_owned_locators_dispatch_directly_to_their_page_objects(tmp_path):
+    log = verified_log()
+    source_url = "http://127.0.0.1:8000/"
+    destination_url = "http://127.0.0.1:8000/inventory.html"
+    log.start_url = source_url
+    log.steps[0].page_url = source_url
+    log.steps[0].locator = LocatorMetadata(
+        type="xpath",
+        value="//*[@id='login-button']",
+        stability_score="HIGH",
+        rule_tier=3,
+    )
+    log.assertions[0].page_url = destination_url
+    log.assertions[0].locator = LocatorMetadata(
+        type="xpath",
+        value="//*[@id='inventory-title']",
+        stability_score="HIGH",
+        rule_tier=3,
+    )
+
+    ir = IRBuilder().build(log)
+    output = tmp_path / "page_owned"
+    Compiler().render(ir, output)
+    generated_test = next((output / "tests").glob("test_*.py")).read_text(
+        encoding="utf-8"
+    )
+
+    assert ir.components == []
+    assert "target = pages['HomePage']" in generated_test
+    assert "assertion_target = pages['InventoryHtmlPage']" in generated_test
+    assert "components.get(" not in generated_test
+
+
+def test_cross_page_shared_locator_dispatches_to_shared_component(tmp_path):
+    log = verified_log()
+    source_url = "http://127.0.0.1:8000/"
+    destination_url = "http://127.0.0.1:8000/inventory.html"
+    log.start_url = source_url
+    log.steps[0].page_url = source_url
+    log.assertions[0].page_url = destination_url
+
+    ir = IRBuilder().build(log)
+    output = tmp_path / "shared_component"
+    Compiler().render(ir, output)
+    generated_test = next((output / "tests").glob("test_*.py")).read_text(
+        encoding="utf-8"
+    )
+
+    assert ir.components == ["SharedUiComponent"]
+    assert "target = components['SharedUiComponent']" in generated_test
+    assert "assertion_target = components['SharedUiComponent']" in generated_test
+
+
 def test_ast_import_allowlist_rejects_unsafe_import(tmp_path):
     unsafe = tmp_path / "unsafe.py"
     unsafe.write_text("import subprocess\n", encoding="utf-8")
@@ -125,3 +228,12 @@ def test_compiler_renders_deterministically_without_llm(tmp_path):
     assert paths
     assert (tmp_path / "generated" / "workflow_ir.json").is_file()
     assert not any("llm" in path.name.lower() for path in paths)
+
+
+def test_generated_conftest_uses_desktop_chrome_viewport(tmp_path):
+    ir = IRBuilder().build(verified_log())
+    Compiler().render(ir, tmp_path / "desktop")
+    conftest = (tmp_path / "desktop" / "conftest.py").read_text(encoding="utf-8")
+
+    assert 'options.add_argument("--window-size=1440,900")' in conftest
+    assert "browser.set_window_size(1440, 900)" in conftest

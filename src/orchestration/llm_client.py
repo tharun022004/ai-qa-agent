@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import asyncio
 import json
+import random
 from dataclasses import dataclass
 from typing import Protocol
+from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 from pydantic import ValidationError
@@ -30,6 +33,7 @@ class OpenAICompatibleLLMClient:
         api_key: str = "ollama",
         timeout_seconds: float = 60.0,
         redactor: SecretRedactor | None = None,
+        fallback_models: list[str] | None = None,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.model = model
@@ -37,31 +41,75 @@ class OpenAICompatibleLLMClient:
         self.timeout_seconds = timeout_seconds
         self.redactor = redactor or SecretRedactor()
         self.redactor.add(api_key)
+        self.fallback_models = list(dict.fromkeys(
+            fallback
+            for fallback in (fallback_models or [])
+            if fallback and fallback != model
+        ))
 
-    async def propose(self, prompt: str) -> LLMResult:
-        schema = json.dumps(
-            LLMResponse.model_json_schema(),
-            separators=(",", ":"),
-        )
+    def _provider_error_message(self, error: HTTPError) -> str:
+        try:
+            response_text = error.read(8192).decode("utf-8", errors="replace")
+        except OSError:
+            response_text = ""
+
+        message: object = getattr(error, "reason", "") or ""
+        if response_text:
+            try:
+                details = json.loads(response_text)
+            except json.JSONDecodeError:
+                message = response_text
+            else:
+                if isinstance(details, dict):
+                    provider_error = details.get("error")
+                    if isinstance(provider_error, dict):
+                        message = (
+                            provider_error.get("message")
+                            or provider_error.get("detail")
+                            or json.dumps(provider_error, ensure_ascii=False)
+                        )
+                    else:
+                        message = (
+                            provider_error
+                            or details.get("message")
+                            or details.get("detail")
+                            or message
+                        )
+                else:
+                    message = details
+
+        sanitized = self.redactor.redact(str(message).strip())
+        return str(sanitized)[:500] or "Provider returned no error details"
+
+    @staticmethod
+    def _retry_after_seconds(error: HTTPError) -> float | None:
+        header = error.headers.get("Retry-After") if error.headers else None
+        if header is None:
+            return None
+        try:
+            seconds = float(header)
+        except (TypeError, ValueError):
+            return None
+        return seconds if seconds >= 0 else None
+
+    def _request(
+        self,
+        prompt: str,
+        system_message: str,
+        model: str,
+    ) -> Request:
         payload = json.dumps({
-            "model": self.model,
+            "model": model,
             "messages": [
-                {
-                    "role": "system",
-                    "content": (
-                        "Return a single JSON object matching this exact JSON Schema, "
-                        "with no extra keys and no Markdown fences. Do not include thought "
-                        "or idempotent fields, COMPLETE or DONE statuses, XPath, HTML, or "
-                        f"raw secret templates. JSON Schema: {schema}"
-                    ),
-                },
+                {"role": "system", "content": system_message},
                 {"role": "user", "content": prompt},
             ],
             "response_format": {"type": "json_object"},
+            "max_tokens": 1024,
             "stream": False,
             "temperature": 0,
         }).encode("utf-8")
-        request = Request(
+        return Request(
             f"{self.base_url}/chat/completions",
             data=payload,
             headers={
@@ -72,8 +120,100 @@ class OpenAICompatibleLLMClient:
             },
             method="POST",
         )
-        with urlopen(request, timeout=self.timeout_seconds) as response:
-            body = json.loads(response.read().decode("utf-8"))
+
+    async def _sleep(self, seconds: float) -> None:
+        await asyncio.sleep(seconds)
+
+    async def propose(self, prompt: str) -> LLMResult:
+        schema = json.dumps(
+            LLMResponse.model_json_schema(),
+            separators=(",", ":"),
+        )
+        system_message = (
+            "Return a single JSON object matching this exact JSON Schema, "
+            "with no extra keys and no Markdown fences. Do not include thought "
+            "or idempotent fields, COMPLETE or DONE statuses, XPath, HTML, or "
+            "raw secret templates. Only emit assertions required by the "
+            "workflow's expected_assertions or explicit verification steps; "
+            "do not invent speculative intermediate assertions on earlier "
+            "steps. assert_text checks visible DOM text (element.text), not "
+            "aria-label; use assert_attribute with attribute='aria-label' for "
+            "aria-label checks, or assert_visible/assert_url when appropriate. "
+            f"JSON Schema: {schema}"
+        )
+        last_error_message = ""
+        last_http_status: int | None = None
+
+        for model in [self.model, *self.fallback_models]:
+            rate_limit_retries = 0
+            transient_retries = 0
+            network_retries = 0
+
+            while True:
+                succeeded = False
+                try:
+                    request = self._request(prompt, system_message, model)
+                    with urlopen(request, timeout=self.timeout_seconds) as response:
+                        body = json.loads(response.read().decode("utf-8"))
+                    succeeded = True
+                except HTTPError as exc:
+                    last_http_status = exc.code
+                    last_error_message = self._provider_error_message(exc)
+                    if exc.code == 429:
+                        retry_after = self._retry_after_seconds(exc)
+                        if retry_after is not None and retry_after > 60:
+                            break
+                        if rate_limit_retries >= 3:
+                            break
+                        if retry_after is None:
+                            delay = (
+                                2 ** (rate_limit_retries + 1)
+                                + random.uniform(0, 0.25)
+                            )
+                        else:
+                            delay = retry_after + 0.5
+                        rate_limit_retries += 1
+                        await self._sleep(delay)
+                        continue
+                    if exc.code in {502, 503, 504}:
+                        if transient_retries >= 2:
+                            break
+                        delay = 2 ** (transient_retries + 1)
+                        transient_retries += 1
+                        await self._sleep(delay + random.uniform(0, 0.25))
+                        continue
+                    raise RuntimeError(
+                        f"LLM request failed (HTTP {exc.code}): "
+                        f"{last_error_message}"
+                    ) from None
+                except URLError as exc:
+                    last_http_status = None
+                    sanitized_reason = self.redactor.redact(str(exc.reason))
+                    last_error_message = str(sanitized_reason)[:500]
+                    if network_retries >= 2:
+                        break
+                    delay = 2 ** (network_retries + 1)
+                    network_retries += 1
+                    await self._sleep(delay + random.uniform(0, 0.25))
+                    continue
+
+                if succeeded:
+                    break
+
+            if succeeded:
+                break
+
+        if not succeeded:
+            if last_http_status is not None:
+                raise RuntimeError(
+                    "LLM request failed after retries and fallback models "
+                    f"(HTTP {last_http_status}): {last_error_message}"
+                ) from None
+            raise RuntimeError(
+                "LLM request failed after retries and fallback models: "
+                f"{last_error_message or 'network request failed'}"
+            ) from None
+
         content = body["choices"][0]["message"]["content"]
         parsed = json.loads(content)
         try:

@@ -109,6 +109,82 @@
     return normalizedText(element.getAttribute("placeholder"));
   }
 
+  function getItemContext(element, ownLabel) {
+    var stopTags = ["main", "body", "table", "form"];
+    var semanticSelector = "tr,li,article,[role='row'],[role='listitem']";
+    var container = element.parentElement;
+    var node = container;
+
+    while (node && node !== document.documentElement) {
+      if (stopTags.indexOf(node.tagName.toLowerCase()) !== -1) {
+        break;
+      }
+      if (node.matches(semanticSelector)) {
+        container = node;
+        break;
+      }
+      node = node.parentElement;
+    }
+
+    if (!node || node === document.documentElement || !node.matches(semanticSelector)) {
+      container = element.parentElement;
+      for (var depth = 0; container && depth < 5; depth += 1) {
+        var tag = container.tagName.toLowerCase();
+        if (stopTags.indexOf(tag) !== -1) {
+          break;
+        }
+
+        var parent = container.parentElement;
+        if (parent) {
+          var classPattern = Array.prototype.join.call(
+            Array.prototype.slice.call(container.classList).sort(),
+            "."
+          );
+          var matchingSiblings = Array.prototype.filter.call(
+            parent.children,
+            function (sibling) {
+              var siblingPattern = Array.prototype.join.call(
+                Array.prototype.slice.call(sibling.classList).sort(),
+                "."
+              );
+              return (
+                sibling.tagName === container.tagName &&
+                siblingPattern === classPattern
+              );
+            }
+          );
+          if (matchingSiblings.length > 1) {
+            break;
+          }
+        }
+        container = parent;
+      }
+    }
+
+    if (!container) {
+      return "";
+    }
+
+    var ownText = normalizedText(ownLabel);
+    var descriptiveElements = container.querySelectorAll(
+      "h1,h2,h3,h4,h5,h6,[role='heading']," +
+      "[data-test*='name'],[data-test*='title'],[class*='title']," +
+      "[class*='name'],td,th,a"
+    );
+    for (var index = 0; index < descriptiveElements.length; index += 1) {
+      var candidate = descriptiveElements[index];
+      if (candidate === element || element.contains(candidate)) {
+        continue;
+      }
+      var text = normalizedText(candidate.textContent);
+      if (!text || text === ownText) {
+        continue;
+      }
+      return normalizedText(text.replace(/\|/g, " ")).slice(0, 60);
+    }
+    return "";
+  }
+
   function getContextContainer(element) {
     var node = element.parentElement;
     while (node) {
@@ -122,6 +198,28 @@
         return node.tagName.toLowerCase() + (
           node.id ? "#" + node.id : ""
         );
+      }
+      node = node.parentElement;
+    }
+    return "";
+  }
+
+  function getLandmark(element) {
+    var roleLandmarks = {
+      banner: "header",
+      navigation: "nav",
+      main: "main",
+      contentinfo: "footer"
+    };
+    var node = element;
+    while (node && node !== document.documentElement) {
+      var tag = node.tagName.toLowerCase();
+      if (["header", "nav", "main", "footer"].indexOf(tag) !== -1) {
+        return tag;
+      }
+      var role = normalizedText(node.getAttribute("role")).toLowerCase();
+      if (roleLandmarks[role]) {
+        return roleLandmarks[role];
       }
       node = node.parentElement;
     }
@@ -258,22 +356,41 @@
     }
     var x = rect.left + rect.width / 2;
     var y = rect.top + rect.height / 2;
+    if (
+      x < 0 ||
+      y < 0 ||
+      x >= window.innerWidth ||
+      y >= window.innerHeight
+    ) {
+      return {
+        obstructed: false,
+        reason: "Element click point is outside viewport"
+      };
+    }
     var stack = document.elementsFromPoint(x, y);
     if (!stack || !stack.length) {
       return {
         obstructed: true,
-        reason: "Element click point has no target"
+        reason: "No element found at target click point"
       };
     }
-    if (stack[0] === element || element.contains(stack[0]) || stack[0].contains(element)) {
+    var top = stack[0];
+    if (top === element || element.contains(top) || top.contains(element)) {
       return {
         obstructed: false,
         reason: ""
       };
     }
+    var description = top.tagName.toLowerCase();
+    if (top.id) {
+      description += "#" + top.id;
+    }
+    if (top.classList && top.classList.length) {
+      description += "." + Array.prototype.join.call(top.classList, ".");
+    }
     return {
       obstructed: true,
-      reason: "Another element is on top of the click point"
+      reason: "Obstructed by " + description
     };
   }
 
@@ -347,7 +464,9 @@
         role: getRole(element),
         accessible_name: accessibleName,
         visible_label: getLabel(element),
+        item_context: getItemContext(element, accessibleName),
         context_container: getContextContainer(element),
+        landmark: getLandmark(element),
         "data-testid": element.getAttribute("data-testid"),
         "data-cy": element.getAttribute("data-cy"),
         id_attribute: element.id || null,

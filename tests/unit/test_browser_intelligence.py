@@ -14,6 +14,7 @@ from src.browser.locator_engine import (
 from src.browser.snapshot_manager import (
     InvalidSnapshotIdError,
     InvalidatedSnapshotError,
+    SnapshotError,
     SnapshotManager,
     StaleSnapshotError,
 )
@@ -212,6 +213,64 @@ def test_unknown_snapshot_id_is_rejected():
         manager.lookup("expired-page", 0)
 
 
+def test_snapshot_target_resolution_uses_semantics_when_locator_changes():
+    manager = SnapshotManager()
+    original_id = manager.create_snapshot([
+        element(
+            "//*[@data-testid='old-target']",
+            accessible_name="Add to cart",
+            visible_label="Add to cart",
+            item_context="Sauce Labs Backpack",
+        )
+    ])
+    original_metadata = manager.get_element_metadata(original_id, 0)
+    refreshed_id = manager.create_snapshot([
+        element(
+            "//*[@data-testid='unrelated']",
+            accessible_name="Open details",
+            visible_label="Open details",
+            item_context="Other product",
+        ),
+        element(
+            "//*[@data-testid='new-target']",
+            accessible_name="Add to cart",
+            visible_label="Add to cart",
+            item_context="Sauce Labs Backpack",
+        ),
+    ])
+
+    assert manager.find_matching_element_id(refreshed_id, original_metadata) == 1
+
+
+def test_snapshot_target_resolution_rejects_ambiguous_semantic_match():
+    manager = SnapshotManager()
+    original_id = manager.create_snapshot([
+        element(
+            "//*[@data-testid='old-target']",
+            accessible_name="Add to cart",
+            visible_label="Add to cart",
+            item_context="Sauce Labs Backpack",
+        )
+    ])
+    original_metadata = manager.get_element_metadata(original_id, 0)
+    refreshed_id = manager.create_snapshot([
+        element(
+            "//*[@data-testid='new-target-1']",
+            accessible_name="Add to cart",
+            visible_label="Add to cart",
+            item_context="Sauce Labs Backpack",
+        ),
+        element(
+            "//*[@data-testid='new-target-2']",
+            accessible_name="Add to cart",
+            visible_label="Add to cart",
+            item_context="Sauce Labs Backpack",
+        ),
+    ])
+
+    assert manager.find_matching_element_id(refreshed_id, original_metadata) is None
+
+
 def test_formatted_llm_payload_masks_xpaths_and_html():
     manager = SnapshotManager()
     snapshot_id = manager.create_snapshot([element()], current_url="https://staging.example.com")
@@ -228,6 +287,140 @@ def test_formatted_llm_payload_masks_xpaths_and_html():
     assert "normalize-space(" not in payload
     assert "<html" not in payload.lower()
     assert "getpagesource" not in payload.lower()
+
+
+def test_formatted_llm_payload_disambiguates_repeated_controls():
+    manager = SnapshotManager()
+    snapshot_id = manager.create_snapshot(
+        [
+            element(
+                accessible_name="Add to cart",
+                visible_label="Add to cart",
+                item_context="Trail shoes",
+            ),
+            element(
+                accessible_name="Add to cart",
+                visible_label="Add to cart",
+                item_context="Coffee beans",
+            ),
+            element(
+                accessible_name="Checkout",
+                visible_label="Checkout",
+                item_context="Order summary",
+            ),
+            element(
+                accessible_name="",
+                visible_label="",
+                item_context="Recommended item| one\n",
+            ),
+        ]
+    )
+
+    payload = manager.format_llm_payload(
+        snapshot_id=snapshot_id,
+        goal="Add an item",
+        current_url="https://staging.example.com",
+    )
+
+    assert "0|button|Add to cart (Trail shoes)" in payload
+    assert "1|button|Add to cart (Coffee beans)" in payload
+    assert "2|button|Checkout" in payload
+    assert "3|button|Recommended item  one" in payload
+
+
+def test_formatted_llm_payload_is_bounded_and_preserves_landmark_context():
+    manager = SnapshotManager()
+    elements = [
+        element("//*[@id='header-link']", accessible_name="Home", visible_label="Home", landmark="header"),
+        element("//*[@id='nav-link']", accessible_name="Products", visible_label="Products", landmark="nav"),
+        element("//*[@id='main-button']", accessible_name="Continue", visible_label="Continue", landmark="main"),
+        element("//*[@id='footer-link']", accessible_name="Privacy", visible_label="Privacy", landmark="footer"),
+        element(
+            "//*[@id='backpack-add']",
+            accessible_name="Add to cart",
+            visible_label="Add to cart",
+            item_context="Sauce Labs Backpack",
+            landmark="main",
+        ),
+        element(
+            "//*[@id='bike-add']",
+            accessible_name="Add to cart",
+            visible_label="Add to cart",
+            item_context="Sauce Labs Bike Light",
+            landmark="main",
+        ),
+        element(
+            "//*[@id='backpack-add']",
+            accessible_name="Add to cart",
+            visible_label="Add to cart",
+            item_context="Sauce Labs Backpack",
+            landmark="main",
+        ),
+    ]
+    for index in range(125):
+        label = "Target Account" if index == 124 else f"Link {index}"
+        elements.append(element(
+            f"//*[@id='link-{index}']",
+            accessible_name=label,
+            visible_label=label,
+            landmark="nav",
+        ))
+
+    snapshot_id = manager.create_snapshot(elements)
+    payload = manager.format_llm_payload(
+        snapshot_id=snapshot_id,
+        goal="Open Target Account",
+        current_url="https://staging.example.com",
+    )
+    rows = [
+        line for line in payload.splitlines()
+        if line.partition("|")[0].isdigit() and "|" in line
+    ]
+
+    assert len(rows) <= 120
+    assert "ELEMENTS_OMITTED:" in payload
+    assert "Target Account [nav]" in payload
+    assert "4|button|Add to cart (Sauce Labs Backpack) [main]" in payload
+    assert "5|button|Add to cart (Sauce Labs Bike Light) [main]" in payload
+    assert not any(line.startswith("6|") for line in rows)
+    for landmark in ("[header]", "[nav]", "[main]", "[footer]"):
+        assert landmark in payload
+
+
+def test_formatted_llm_payload_distinguishes_aria_label_from_visible_text():
+    manager = SnapshotManager()
+    snapshot_id = manager.create_snapshot([
+        element(
+            accessible_name="Add to basket",
+            visible_label="Add to basket",
+            normalized_text="Add to cart",
+        )
+    ])
+
+    payload = manager.format_llm_payload(
+        snapshot_id=snapshot_id,
+        goal="Add the product",
+        current_url="https://staging.example.com",
+    )
+
+    assert "0|button|Add to basket (visible text: Add to cart)" in payload
+    metadata = manager.get_element_metadata(snapshot_id, 0)
+    assert metadata["normalized_text"] == "Add to cart"
+
+
+@pytest.mark.parametrize("leaking_label", ["//*[@id='secret']", "<html>raw page</html>"])
+def test_formatted_llm_payload_rejects_xpath_and_html_labels(leaking_label):
+    manager = SnapshotManager()
+    snapshot_id = manager.create_snapshot(
+        [element(visible_label=leaking_label, accessible_name=leaking_label)]
+    )
+
+    with pytest.raises(SnapshotError, match="XPath or raw HTML"):
+        manager.format_llm_payload(
+            snapshot_id=snapshot_id,
+            goal="Inspect page",
+            current_url="https://staging.example.com",
+        )
 
 
 def test_locator_metadata_is_categorical_not_probability():
@@ -250,6 +443,8 @@ def test_dom_distiller_file_exists_and_is_readable():
     assert "elementsFromPoint" in content
     assert "document.evaluate" in content
     assert "data-testid" in content
+    assert "function getLandmark" in content
+    assert "landmark: getLandmark(element)" in content
 
 
 def test_dom_distiller_javascript_syntax():

@@ -106,21 +106,7 @@ class Compiler:
 
         conftest = output / "conftest.py"
         conftest.write_text(
-            "import os\n"
-            "import pytest\n"
-            "from selenium import webdriver\n\n"
-            "@pytest.fixture\n"
-            "def driver():\n"
-            "    options = webdriver.ChromeOptions()\n"
-            "    if os.getenv('AI_QA_HEADLESS', '1').lower() not in {'0', 'false', 'no'}:\n"
-            "        options.add_argument('--headless=new')\n"
-            "    options.add_argument('--no-sandbox')\n"
-            "    options.add_argument('--disable-dev-shm-usage')\n"
-            "    browser = webdriver.Chrome(options=options)\n"
-            "    try:\n"
-            "        yield browser\n"
-            "    finally:\n"
-            "        browser.quit()\n",
+            self.environment.get_template("conftest.j2").render(),
             encoding="utf-8",
         )
         written.append(conftest)

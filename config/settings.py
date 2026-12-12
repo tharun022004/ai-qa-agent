@@ -8,6 +8,8 @@ ALLOWED_DOMAINS = [
     "localhost",
     "127.0.0.1",
     "staging.example.com",
+    "www.saucedemo.com",
+    "practicetestautomation.com",
 ]
 
 MCP_SERVER_COMMAND = [

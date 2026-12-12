@@ -1,0 +1,133 @@
+{
+  "test_name": "saucedemo_login_and_cart",
+  "start_url": "https://www.saucedemo.com",
+  "preconditions": [],
+  "teardown": [
+    "quit_webdriver"
+  ],
+  "pages": [
+    "HomePage",
+    "InventoryHtmlPage",
+    "CartHtmlPage"
+  ],
+  "components": [
+    "SharedUiComponent"
+  ],
+  "locators": [
+    {
+      "locator_ref": "element_1",
+      "page": "HomePage",
+      "component": "SharedUiComponent",
+      "type": "xpath",
+      "value": "//*[@id='user-name']"
+    },
+    {
+      "locator_ref": "element_2",
+      "page": "HomePage",
+      "component": "SharedUiComponent",
+      "type": "xpath",
+      "value": "//*[@id='password']"
+    },
+    {
+      "locator_ref": "element_3",
+      "page": "InventoryHtmlPage",
+      "component": "SharedUiComponent",
+      "type": "xpath",
+      "value": "//*[@id='login-button']"
+    },
+    {
+      "locator_ref": "element_4",
+      "page": "InventoryHtmlPage",
+      "component": "SharedUiComponent",
+      "type": "xpath",
+      "value": "//*[@id='add-to-cart-sauce-labs-backpack']"
+    },
+    {
+      "locator_ref": "element_5",
+      "page": "CartHtmlPage",
+      "component": "SharedUiComponent",
+      "type": "xpath",
+      "value": "//a[@role='button' and @aria-label='Cart, 1 items']"
+    },
+    {
+      "locator_ref": "element_6",
+      "page": "CartHtmlPage",
+      "component": "SharedUiComponent",
+      "type": "xpath",
+      "value": "//*[@id='item_4_title_link']"
+    }
+  ],
+  "steps": [
+    {
+      "step_id": 1,
+      "page": "HomePage",
+      "component": "SharedUiComponent",
+      "action": "fill",
+      "locator_ref": "element_1",
+      "value_ref": "SAUCE_USERNAME",
+      "value": null
+    },
+    {
+      "step_id": 1,
+      "page": "HomePage",
+      "component": "SharedUiComponent",
+      "action": "fill",
+      "locator_ref": "element_2",
+      "value_ref": "SAUCE_PASSWORD",
+      "value": null
+    },
+    {
+      "step_id": 1,
+      "page": "InventoryHtmlPage",
+      "component": "SharedUiComponent",
+      "action": "click",
+      "locator_ref": "element_3",
+      "value_ref": null,
+      "value": null
+    },
+    {
+      "step_id": 2,
+      "page": "InventoryHtmlPage",
+      "component": "SharedUiComponent",
+      "action": "click",
+      "locator_ref": "element_4",
+      "value_ref": null,
+      "value": null
+    },
+    {
+      "step_id": 3,
+      "page": "CartHtmlPage",
+      "component": "SharedUiComponent",
+      "action": "click",
+      "locator_ref": "element_5",
+      "value_ref": null,
+      "value": null
+    }
+  ],
+  "assertions": [
+    {
+      "step_id": 4,
+      "page": "CartHtmlPage",
+      "component": "SharedUiComponent",
+      "cmd": "assert_visible",
+      "locator_ref": "element_6",
+      "attribute": null,
+      "operator": "equals",
+      "expected": 1
+    },
+    {
+      "step_id": 4,
+      "page": "CartHtmlPage",
+      "component": "SharedUiComponent",
+      "cmd": "assert_text",
+      "locator_ref": "element_6",
+      "attribute": null,
+      "operator": "contains",
+      "expected": "Sauce Labs Backpack"
+    }
+  ],
+  "environment_secret_refs": [
+    "SAUCE_PASSWORD",
+    "SAUCE_USERNAME"
+  ]
+}

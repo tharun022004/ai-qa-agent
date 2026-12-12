@@ -1,18 +1,18 @@
-# Implementation Report: AI QA Agent, Phases 1–5
+# Implementation Report: AI QA Agent — Phases 1–5 and Reliability Hardening
 
 **Prepared:** 2026-12-12  
 **Project:** Low-Token AI Automation Script Generator  
 **Specification:** [Technical Design Document](./ai_qa_agent_tdd.md) (v3.1)  
 **Repository guidance:** [Copilot instructions](../.github/copilot-instructions.md)  
-**Status:** Gate 1 implementation through Phase 5 is present in the working tree. The complete current test suite passes. This report does not claim production readiness or completion of Gate 2 hardening.
+**Status:** Phases 1–5 and the follow-up reliability work documented below are present in the working tree. The latest complete repository test run passes. This report does not claim production readiness or completion of Gate 2 hardening.
 
 ## 1. Executive summary
 
-The project now implements the five requested Gate 1 phases: typed workflow/LLM contracts, DOM and locator intelligence, a Selenium MCP adapter, deterministic governance and orchestration, and a typed IR compiler with CLI and end-to-end tests.
+The project implements the five requested Gate 1 phases: typed workflow/LLM contracts, DOM and locator intelligence, a Selenium MCP adapter, deterministic governance and orchestration, and a typed IR compiler with CLI and end-to-end tests. Subsequent hardening has addressed live multi-page navigation, viewport and obstruction handling, repeated-card disambiguation, snapshot refresh safety, assertion defaults, generated Page Object routing, desktop viewport consistency, and rate-limited LLM APIs.
 
 The central safety boundary is maintained: the LLM proposes actions and outcomes, while deterministic Python code validates the response, checks the snapshot and locator, applies trusted policy, executes browser actions, verifies outcomes, and authorizes completion. The LLM receives compact element rows bound to a snapshot identifier rather than raw HTML or XPath strings. Secrets are referenced by environment-variable name and resolved locally.
 
-The latest full-suite run completed with **93 passed**, including both E2E tests and the live MCP integration test. A focused serialization test also verifies that compiling a log and its JSON round-trip produce identical IR and preserve the original `start_url`.
+The latest full-suite run completed with **120 passed**, including both E2E tests and the live MCP integration test. New focused tests cover LLM retry/fallback behavior, API-key redaction, bounded snapshots, page-settle polling, shifted element IDs, viewport scrolling, overlay obstruction diagnostics, and structured persistence of pre-action locator failures.
 
 ## 2. Scope and implementation status
 
@@ -23,20 +23,21 @@ The latest full-suite run completed with **93 passed**, including both E2E tests
 | 3 | Official Python MCP stdio client, live tool/schema discovery, browser adapter methods, mocked unit tests and live integration test | Complete |
 | 4 | Deterministic policy, secret resolution/redaction, verification, safe retries, completion gate, action logging, LLM client and orchestration | Complete |
 | 5 | Verified-log-to-IR builder, Jinja2 compiler, validation pipeline, CLI, local portal, compiler and full-workflow E2E suites | Complete |
+| Follow-up hardening | Real-world navigation, compact snapshots, retry/fallback handling, locator ownership and desktop viewport consistency | Complete; details below |
 
 This scope does not include production hardening such as containerized execution, cross-browser testing, distributed browser workers, or a production test-data lifecycle service.
 
 ## 3. Architecture and end-to-end flow
 
 1. `WorkflowInput` is validated. The trusted hostname allowlist, pinned MCP command and timeouts come from [settings.py](../config/settings.py), not from workflow JSON.
-2. The orchestrator starts an isolated Selenium MCP browser session and navigates to the allowed starting URL.
-3. [dom_distiller.js](../src/browser/dom_distiller.js) examines interactive elements and creates local locator metadata. The locator engine applies the priority rules from [locator_rules.json](../config/locator_rules.json), checks uniqueness and semantics, and supports pre-action revalidation.
-4. The snapshot manager assigns a versioned ID such as `page_001`, stores the XPath-bearing locator metadata locally, and emits only compact `ID|tag|label` rows for the LLM.
+2. The orchestrator starts an isolated Selenium MCP browser session, requests a 1440x900 desktop viewport, navigates to the allowed starting URL, and waits (bounded) for `document.readyState` before snapshotting.
+3. [dom_distiller.js](../src/browser/dom_distiller.js) examines interactive elements and creates local locator metadata, including repeated-card `item_context` and separate landmark context. It distinguishes off-viewport click points from overlay obstruction while retaining strict overlay checks. The locator engine applies the priority rules from [locator_rules.json](../config/locator_rules.json), checks uniqueness and semantics, and supports pre-action scroll/revalidation.
+4. The snapshot manager assigns a versioned ID such as `page_001`, stores XPath-bearing locator metadata locally, and emits at most 120 goal-prioritized `ID|tag|label` rows. It retains item/landmark context, counts omitted entries, and never renumbers the original element IDs.
 5. The LLM returns a strict Pydantic-validated response. Only `CONTINUE`, `PROPOSE_DONE`, `FAIL`, and `NEED_HUMAN` are accepted; `DONE`, `COMPLETE`, unknown commands, extra authority fields, stale snapshots, and raw secret templates are rejected.
 6. The policy layer checks domain and action scope, classifies risk locally, resolves `value_ref` values from environment variables, and redacts secret values from applicable logs and diagnostics.
-7. The orchestrator revalidates the locator immediately before each browser interaction. Selenium execution is followed by execution and outcome verification. Retry decisions depend on the deterministic risk class and dispatch outcome.
+7. The orchestrator revalidates the locator immediately before each browser interaction. Selenium execution is followed by execution and outcome verification. URL-changing actions wait for page readiness, validate the resulting domain, invalidate the source snapshot and distill the destination. Planned targets are re-resolved by unique XPath or semantic metadata; unresolved targets trigger replanning rather than falling back to stale integer IDs. Retry decisions depend on deterministic risk and dispatch outcome.
 8. The completion gate alone can authorize `COMPLETE`, and only when required steps and assertions pass without unresolved errors.
-9. The action logger writes a validated `WorkflowExecutionLog` with action/assertion records, token telemetry, and the original workflow `start_url`. The IR builder rejects incomplete or unsuccessful logs and creates a typed `TestWorkflowIR`.
+9. The action logger writes a validated `WorkflowExecutionLog` with action/assertion records, token telemetry, the original workflow `start_url`, and redacted locator-validation reasons. Actions retain their source-page URL; assertions retain the URL at verification time. Unrecoverable pre-action validation errors are persisted and escalated to `NEED_HUMAN`, and unexpected run exceptions persist `FAIL` before propagating. The IR builder rejects incomplete or unsuccessful logs and creates a typed `TestWorkflowIR`.
 10. The compiler renders standalone Selenium/pytest files from the IR with Jinja2 and no LLM call. The validator checks IR, Python syntax, imports, and test collection. The E2E tests additionally execute generated suites against the local portal.
 
 ### Trust and data boundaries
@@ -61,11 +62,11 @@ The Pydantic models cover workflow input, strict LLM responses and typed command
 
 ### Phase 2 — browser intelligence
 
-[dom_distiller.js](../src/browser/dom_distiller.js) is a self-contained browser script for identifying visible, enabled, interactable semantic/ARIA/contenteditable elements. It gathers labels and context, builds candidate relative XPaths according to configured priority, checks locator uniqueness, avoids configured dynamic-ID patterns, and tracks significant DOM changes with a mutation observer.
+[dom_distiller.js](../src/browser/dom_distiller.js) is a self-contained browser script for identifying visible, enabled, interactable semantic/ARIA/contenteditable elements. It gathers labels, repeated-item context and a separate landmark field, builds candidate relative XPaths according to configured priority, checks locator uniqueness, avoids configured dynamic-ID patterns, and tracks significant DOM changes with a mutation observer. Off-viewport click points are not misclassified as overlays; genuine overlay detection remains active.
 
-[locator_engine.py](../src/browser/locator_engine.py) loads the trusted locator rules and performs uniqueness, duplicate, dynamic-ID, semantic/context, and pre-action validity checks. [snapshot_manager.py](../src/browser/snapshot_manager.py) maintains snapshot IDs and local mappings, invalidates stale snapshots, and formats the compact LLM payload without XPath or raw HTML.
+[locator_engine.py](../src/browser/locator_engine.py) loads the trusted locator rules and performs uniqueness, duplicate, dynamic-ID, semantic/context, and pre-action validity checks. Before interaction, the orchestrator scrolls off-screen targets into view, recomputes the click point, and records a descriptive obstruction reason if another element covers it. [snapshot_manager.py](../src/browser/snapshot_manager.py) maintains snapshot IDs and local mappings, invalidates stale snapshots, disambiguates repeated controls with `item_context`, and formats a bounded compact LLM payload without XPath or raw HTML.
 
-**Milestone test result:** JavaScript syntax check passed; 44 tests passed.
+**Milestone test result:** JavaScript syntax check passed; 44 tests passed at the Phase 2 checkpoint. Follow-up browser-intelligence tests cover repeated controls, visible-text labeling, landmark retention, payload bounds, omission accounting, and XPath/HTML leak rejection.
 
 ### Phase 3 — Selenium MCP integration
 
@@ -75,7 +76,7 @@ Before implementing the adapter, the pinned MCP server was connected over stdio 
 
 Discovered resources: `browser-status://current` and `accessibility://current`. The live tool listing returned null `inputSchema` values, so the pinned package’s installed source was used to corroborate concrete argument schemas; tool names and call parameters were not guessed. The adapter also obtains the current URL using a verified `execute_script` call returning `window.location.href`.
 
-[mcp_client.py](../src/browser/mcp_client.py) uses the official Python MCP stdio client, discovers and caches tools, validates outgoing arguments, isolates session lifecycle, exposes browser operations through an injectable adapter, and maps transport/Selenium failures to typed errors. Unit tests use mocked MCP sessions; the integration test uses the real pinned server.
+[mcp_client.py](../src/browser/mcp_client.py) uses the official Python MCP stdio client, discovers and caches tools, validates outgoing arguments, isolates session lifecycle, exposes browser operations through an injectable adapter, and maps transport/Selenium failures to typed errors. Live MCP Chrome sessions request a 1440x900 window so navigation discovery uses a desktop layout. The generated standalone Selenium fixture uses the same dimensions through Chrome options and an explicit window-size fallback. Unit tests use mocked MCP sessions; the integration test uses the real pinned server.
 
 **Milestone test result:** 54 non-integration tests and one live integration test passed.
 
@@ -86,16 +87,16 @@ Discovered resources: `browser-status://current` and `accessibility://current`. 
 - [retry_manager.py](../src/execution/retry_manager.py) distinguishes dispatch/outcome states and blocks automatic retries for state-changing, destructive, and unknown-outcome actions. Safe retries are bounded.
 - [completion_gate.py](../src/execution/completion_gate.py) is the sole completion authority.
 - [action_logger.py](../src/execution/action_logger.py) writes validated structured logs, assertions, retry/error information, and token telemetry with redaction.
-- [llm_client.py](../src/orchestration/llm_client.py) defines an injectable `LLMClient` protocol and an OpenAI-compatible client implemented with `urllib.request`; it sends the compact `LLMResponse` JSON Schema, requests JSON-object mode, sets explicit JSON and User-Agent headers, validates returned JSON as `LLMResponse`, redacts validation diagnostics, and records token usage.
-- [orchestrator.py](../src/orchestration/orchestrator.py) coordinates the injected browser, snapshot, locator, policy, verification, retry, completion, logging, and LLM components. It checks allowed navigation, refreshes after relevant DOM changes, revalidates locators before actions, supplies only workflow-authorized `value_ref` names to the LLM, prunes prior element blocks from history, and closes browser resources in teardown. The policy layer rejects references outside the workflow’s allowed list.
+- [llm_client.py](../src/orchestration/llm_client.py) defines an injectable `LLMClient` protocol and an OpenAI-compatible client implemented with `urllib.request`; it sends the compact `LLMResponse` JSON Schema, requests JSON-object mode, sets explicit JSON and User-Agent headers, validates returned JSON as `LLMResponse`, redacts validation diagnostics, and records token usage. Follow-up resilience includes a 1024-token output cap, bounded `Retry-After`/exponential-backoff retries for HTTP 429, bounded retries for HTTP 502/503/504 and URL errors, and optional fallback models. Provider error bodies are parsed safely and sanitized before errors are raised; credentials and authorization headers are never included in diagnostics.
+- [orchestrator.py](../src/orchestration/orchestrator.py) coordinates the injected browser, snapshot, locator, policy, verification, retry, completion, logging, and LLM components. It checks allowed navigation, waits up to five seconds for document readiness after initial navigation and URL changes, refreshes after relevant DOM changes, re-resolves planned targets after snapshots shift, revalidates locators before actions, supplies only workflow-authorized `value_ref` names to the LLM, prunes prior element blocks from history, and closes browser resources in teardown. Action steps retain the URL from before dispatch, while assertions retain the URL at verification time. The policy layer rejects references outside the workflow’s allowed list.
 
 **Milestone test result:** 81 tests passed, with the live integration test deselected at that checkpoint.
 
 ### Phase 5 — typed compiler, CLI and E2E
 
-[ir_builder.py](../src/compiler/ir_builder.py) accepts only `COMPLETE` logs with successful, verified actions and passing assertions. It rejects missing required assertions/locators and invalid secret-reference names. It maps logged selectors into typed locator definitions, groups page/component references, preserves assertion operators and uses environment-variable names rather than resolved secret values. The original start URL is stored in the execution log and is the same source for both `run` and `compile`; older logs without it fall back to their first verified step URL.
+[ir_builder.py](../src/compiler/ir_builder.py) accepts only `COMPLETE` logs with successful, verified actions and passing assertions. It rejects missing required assertions/locators and invalid secret-reference names. It maps logged selectors into typed locator definitions, keeps page-owned locators in their Page Objects, and groups identical selectors used across multiple pages into the shared component. Generated tests dispatch directly to the owning page unless a locator is genuinely shared. Assertions retain their verification-time page, and the original start URL is stored in the execution log and is the same source for both `run` and `compile`; older logs without it fall back to their first verified step URL.
 
-[compiler.py](../src/compiler/compiler.py) renders `page_object.j2`, `component.j2`, and `test_script.j2` deterministically. Generated tests use explicit Selenium waits, cover the supported assertion operators, use environment lookups for secret references, default to headless Chrome, and always quit the WebDriver. The output structure is:
+[compiler.py](../src/compiler/compiler.py) renders `page_object.j2`, `component.j2`, `test_script.j2`, and `conftest.j2` deterministically. Generated tests use explicit Selenium waits, cover the supported assertion operators, use environment lookups for secret references, default to headless Chrome, set the Chrome window to 1440x900, and always quit the WebDriver. Page-owned locators dispatch to their own Page Objects; only locators shared across pages dispatch through a reusable component. `run` and `compile` normalize `start_url` through the same serialized execution-log path. The output structure is:
 
 ```text
 <output>/
@@ -117,10 +118,26 @@ Discovered resources: `browser-status://current` and `accessibility://current`. 
 
 - `run`: validate a workflow JSON, execute it through the orchestrator, save `action_log.json`, then build, compile, and validate the generated suite.
 - `compile`: compile an existing verified action log with zero LLM calls.
+- `run` also accepts `--llm-fallback-models` as a comma-separated model list.
 
 [mock_portal_server.py](../tests/fixtures/mock_portal_server.py) uses only Python’s standard library (`http.server` and threading). It simulates a login form, validation, an orders dashboard, status filtering, and dynamic DOM updates. The sample input is [pending_orders_workflow.json](../examples/pending_orders_workflow.json).
 
 Two independent E2E tests cover compiler-only execution and the full real-browser workflow. The full workflow uses a deterministic scripted LLM and local test credentials, verifies completion and saved telemetry, compiles the log, validates the suite, checks generated files for secret leakage, and runs the generated pytest suite without an LLM.
+
+### Post-phase hardening and reliability work
+
+The following refinements were made after the initial Phase 1–5 implementation. They preserve the v3.1 contracts and do not change the pinned dependency manifest or trusted locator-rule JSON:
+
+- **LLM boundary and API transport:** OpenAI-compatible requests include `Accept: application/json`, `User-Agent: ai-qa-agent/1.0`, `response_format: {"type":"json_object"}`, and `max_tokens: 1024`. The system prompt embeds the compact schema returned by `LLMResponse.model_json_schema()` and tells the model not to emit extra authority fields, completion statuses, XPath, HTML, or raw secret templates. It also distinguishes visible-text assertions from `aria-label` checks and discourages speculative assertions.
+- **Rate limits and provider failures:** HTTP 429 responses honor numeric `Retry-After` values up to 60 seconds with a 0.5-second buffer, or use 2/4/8-second exponential waits with small jitter when the header is absent. Retries are bounded to three per model; longer daily-quota waits and exhausted retry windows advance to configured fallback models. HTTP 502/503/504 and network URL errors receive bounded transient retries. Provider messages are parsed safely, redacted, and included with status information in raised errors. The test suite verifies behavior with mocked HTTP responses; it does not claim a live rate-limit test against an external provider.
+- **Page readiness and URL ownership:** Initial navigation and detected URL changes poll `document.readyState` for up to five seconds, with graceful return for existing fakes that do not implement the script. After a URL change, the domain is revalidated and a destination snapshot is extracted before subsequent planned elements/assertions are considered. Action records keep the source URL; assertions keep their verification-time URL.
+- **Viewport and obstruction handling:** Discovery and generated standalone runs use a consistent 1440x900 desktop viewport. Pre-action validation scrolls off-screen targets to the viewport center before checking the click point. Distillation reports off-viewport separately from overlays, while a genuine covering overlay remains an obstruction. The failure reason is stored in the structured log and escalated instead of becoming an unhandled locator exception.
+- **Repeated controls and compact prompt payloads:** The distiller derives `item_context` from a repeating card/row and separately records header/nav/main/footer landmarks without changing `accessible_name` or `context_container` semantics. Repeated labels are disambiguated in payload rows. The snapshot formatter deduplicates identical locator/metadata entries, ranks rows by workflow-goal relevance, preserves landmark representation and original IDs, caps output at 120 rows, and reports the omitted count. XPath/raw-HTML leakage checks remain enabled.
+- **Snapshot refresh safety:** At each LLM turn, the original metadata for every planned action/assertion target is captured. Following a mutation or navigation refresh, a target is resolved only by a unique exact XPath or a unique semantic identity. If it cannot be resolved uniquely, execution stops that stale plan and requests a fresh plan rather than reusing an integer ID that may now refer to another element.
+- **Assertions, logs, and compilation:** Null assertion operators/expected values receive deterministic command-appropriate defaults. Assertions remain tied to visible DOM text rather than `aria-label`. Unexpected exceptions persist a `FAIL` log before propagating. Generated tests use page-owned objects unless a selector is genuinely shared, and direct log compilation matches compilation from the serialized-log round trip.
+- **Examples and regressions:** The repository includes local portal, pending-orders, SauceDemo, and multi-page workflow examples. Focused regression tests cover retry/backoff/fallback and credential redaction; page-settle behavior; changed/disappeared target handling; item context, landmark retention and payload bounds; desktop viewport configuration; page-owned POM routing; assertion defaults; and error-log persistence.
+
+No Pydantic v3.1 contract was weakened for these refinements. The requirements manifest and `config/locator_rules.json` remain unchanged.
 
 ## 5. Repository implementation inventory
 
@@ -130,7 +147,7 @@ Two independent E2E tests cover compiler-only execution and the full real-browse
 - [config/locator_rules.json](../config/locator_rules.json)
 - [main.py](../main.py)
 - [pytest.ini](../pytest.ini)
-- [examples/pending_orders_workflow.json](../examples/pending_orders_workflow.json)
+- Workflow examples: [local_portal_workflow.json](../examples/local_portal_workflow.json), [pending_orders_workflow.json](../examples/pending_orders_workflow.json), [saucedemo_workflow.json](../examples/saucedemo_workflow.json), [pta_multipage_workflow.json](../examples/pta_multipage_workflow.json)
 
 ### Source modules
 
@@ -139,11 +156,11 @@ Two independent E2E tests cover compiler-only execution and the full real-browse
 - **Execution:** [policy_engine.py](../src/execution/policy_engine.py), [verifier.py](../src/execution/verifier.py), [retry_manager.py](../src/execution/retry_manager.py), [completion_gate.py](../src/execution/completion_gate.py), [action_logger.py](../src/execution/action_logger.py)
 - **Orchestration:** [llm_client.py](../src/orchestration/llm_client.py), [orchestrator.py](../src/orchestration/orchestrator.py)
 - **Compiler:** [ir_builder.py](../src/compiler/ir_builder.py), [compiler.py](../src/compiler/compiler.py), [validator.py](../src/compiler/validator.py)
-- **Templates:** [page_object.j2](../templates/page_object.j2), [component.j2](../templates/component.j2), [test_script.j2](../templates/test_script.j2)
+- **Templates:** [page_object.j2](../templates/page_object.j2), [component.j2](../templates/component.j2), [test_script.j2](../templates/test_script.j2), [conftest.j2](../templates/conftest.j2)
 
 ### Tests and fixtures
 
-- Unit tests: [test_models.py](../tests/unit/test_models.py), [test_browser_intelligence.py](../tests/unit/test_browser_intelligence.py), [test_mcp_client.py](../tests/unit/test_mcp_client.py), [test_governance_and_orchestrator.py](../tests/unit/test_governance_and_orchestrator.py), [test_compiler_and_validator.py](../tests/unit/test_compiler_and_validator.py)
+- Unit tests: [test_models.py](../tests/unit/test_models.py), [test_browser_intelligence.py](../tests/unit/test_browser_intelligence.py), [test_mcp_client.py](../tests/unit/test_mcp_client.py), [test_llm_client.py](../tests/unit/test_llm_client.py), [test_governance_and_orchestrator.py](../tests/unit/test_governance_and_orchestrator.py), [test_compiler_and_validator.py](../tests/unit/test_compiler_and_validator.py)
 - Live MCP integration: [test_mcp_live.py](../tests/integration/test_mcp_live.py)
 - E2E: [test_compiler_e2e.py](../tests/e2e/test_compiler_e2e.py), [test_full_workflow_e2e.py](../tests/e2e/test_full_workflow_e2e.py)
 - Fixture: [mock_portal_server.py](../tests/fixtures/mock_portal_server.py)
@@ -170,13 +187,12 @@ Latest verification commands and results:
 
 | Command | Result |
 |---|---:|
-| `.venv\Scripts\python.exe -m pytest -v tests\unit\test_compiler_and_validator.py` | 5 passed |
-| `.venv\Scripts\python.exe -m pytest -v` | 93 passed |
-| `.venv\Scripts\python.exe -m pytest -v --collect-only output\live_demo` | 1 generated test collected |
+| `.venv\Scripts\python.exe -m pytest -q tests\unit\test_llm_client.py tests\unit\test_governance_and_orchestrator.py tests\unit\test_browser_intelligence.py` | 77 passed |
+| `.venv\Scripts\python.exe -m pytest -v` | 120 passed |
+| `node --check src\browser\dom_distiller.js` | Passed |
+| `git diff --check` | Passed |
 
-The generated suite was also explicitly executed by path; it selected the generated test but failed at runtime because `QA_PORTAL_USERNAME` was not set in the environment. This is separate from pytest path selection. The unqualified global `python` executable on this machine does not have pytest installed, so the project virtual-environment interpreter was used for the successful full run.
-
-The full suite includes the live MCP integration test. Both E2E tests passed. The full-workflow E2E asserted:
+The full suite includes the live MCP integration test and both E2E tests; all passed. The full-workflow E2E asserted:
 
 | Telemetry field | Value |
 |---|---:|
@@ -187,7 +203,7 @@ The full suite includes the live MCP integration test. Both E2E tests passed. Th
 
 It also confirmed `COMPLETE` status, passing assertions, a redacted saved action log, no hardcoded test password in generated Python, and successful standalone generated-suite execution.
 
-The non-integration suite includes the JavaScript syntax check for the DOM distiller. The separate phase-2 `node --check src/browser/dom_distiller.js` check also passed.
+Standalone generated suites that rely on `value_ref` credentials still require the corresponding environment variables to be set before execution. The LLM rate-limit, fallback, and redaction cases are tested with mocked provider responses; no external provider quota behavior was exercised in the latest suite.
 
 ## 8. Deviations, limitations, and follow-up
 
@@ -204,6 +220,7 @@ The full-workflow E2E also required browser, locator engine, and snapshot manage
 - The checked-in test portal is a stdlib HTTP server, not Flask, as required by the no-new-dependency constraint.
 - Generated-code checks are static AST/import checks plus test collection; they are not a container or OS-level sandbox.
 - Screenshot secret-redaction behavior, cross-browser behavior, repeated-run confidence metrics, and the TDD’s Gate 1 aggregate target of ten scenarios with at least 90% workflow success have not been established by the current test set.
+- The new 429/5xx/network retry behavior and model fallback are covered by unit tests with mocked responses; live provider-specific retry-header and fallback compatibility remain deployment checks.
 - `pytest-html` remains pinned but automated HTML report generation is not wired into the CLI.
 - No production-readiness claim is made. The TDD’s Gate 2 hardening—including sandboxed execution, expanded browser contexts, concurrency, and broader evaluation—remains future work.
 
@@ -215,5 +232,5 @@ Recommended review sequence:
 
 1. Read the [TDD](./ai_qa_agent_tdd.md) and this report together, paying particular attention to the validation-pipeline and Gate 2 notes above.
 2. Review trusted configuration and contract boundaries first, then browser/MCP execution, governance/orchestration, and compiler output.
-3. Re-run the complete test suite in the team’s intended environment. The live integration and E2E tests require the pinned npm MCP server and a working headless Chrome setup.
+3. Re-run `.venv\Scripts\python.exe -m pytest -v` in the team’s intended environment. The live integration and E2E tests require the pinned npm MCP server and a working headless Chrome setup; separately compiled suites may additionally require environment-backed test credentials.
 4. Before production use, prioritize sandboxing generated tests, verifying screenshot redaction, broadening repeatability/security evaluations, and deciding whether the TDD’s separate history/state modules and HTML reporting are required.

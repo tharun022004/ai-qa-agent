@@ -241,7 +241,10 @@ class LocatorEngine:
                 live_state.get("obstruction_reason") or "Element click point is obstructed"
             )
         if not live_state.get("unobstructed", True):
-            raise ObstructedElementError("Element click point is unobstructed")
+            raise ObstructedElementError(
+                live_state.get("obstruction_reason")
+                or "Element click point is obstructed"
+            )
         if expected_semantics is not None:
             self.validate_semantic_context(expected_semantics, live_state)
         return True

@@ -1,10 +1,13 @@
 import json
+from io import BytesIO
+from urllib.error import HTTPError
 
 import pytest
 
 from src.execution.policy_engine import SecretRedactor
 from src.models.llm_contract import LLMResponse
 from src.orchestration.llm_client import OpenAICompatibleLLMClient
+from main import _parse_fallback_models
 
 
 class FakeHTTPResponse:
@@ -19,6 +22,32 @@ class FakeHTTPResponse:
 
     def read(self) -> bytes:
         return json.dumps(self.body).encode("utf-8")
+
+
+def success_response():
+    return FakeHTTPResponse({
+        "choices": [{
+            "message": {
+                "content": json.dumps({
+                    "snapshot_id": "page_001",
+                    "proposed_status": "CONTINUE",
+                    "actions": [],
+                    "assertions": [],
+                }),
+            },
+        }],
+        "usage": {"prompt_tokens": 4, "completion_tokens": 2},
+    })
+
+
+def http_error(status, headers=None, message="provider error"):
+    return HTTPError(
+        "https://api.example.test/v1/chat/completions",
+        status,
+        "provider failure",
+        headers or {},
+        BytesIO(json.dumps({"error": {"message": message}}).encode("utf-8")),
+    )
 
 
 @pytest.mark.asyncio
@@ -63,10 +92,14 @@ async def test_openai_request_uses_json_schema_format_and_user_agent(monkeypatch
     assert request.get_header("User-agent") == "ai-qa-agent/1.0"
     assert request.get_header("Accept") == "application/json"
     assert payload["response_format"] == {"type": "json_object"}
+    assert payload["max_tokens"] == 1024
     assert compact_schema in system_prompt
     assert "single JSON object" in system_prompt
     assert "no extra keys" in system_prompt
     assert "no Markdown fences" in system_prompt
+    assert "do not invent speculative intermediate assertions" in system_prompt
+    assert "assert_text checks visible DOM text (element.text), not aria-label" in system_prompt
+    assert "assert_attribute with attribute='aria-label'" in system_prompt
     assert result.response.proposed_status == "CONTINUE"
     assert result.input_tokens == 4
     assert result.output_tokens == 2
@@ -102,3 +135,123 @@ async def test_validation_error_details_are_included_without_secret_values(monke
     assert "extra_forbidden" in message
     assert secret not in message
     assert error.value.__suppress_context__
+
+
+@pytest.mark.asyncio
+async def test_rate_limit_retry_after_waits_then_succeeds(monkeypatch):
+    calls = []
+    delays = []
+
+    def fake_urlopen(request, timeout):
+        calls.append(request)
+        if len(calls) == 1:
+            raise http_error(429, {"Retry-After": "2"}, "rate limited")
+        return success_response()
+
+    async def fake_sleep(seconds):
+        delays.append(seconds)
+
+    monkeypatch.setattr("src.orchestration.llm_client.urlopen", fake_urlopen)
+    client = OpenAICompatibleLLMClient()
+    monkeypatch.setattr(client, "_sleep", fake_sleep)
+
+    result = await client.propose("Inspect the page.")
+
+    assert result.response.proposed_status == "CONTINUE"
+    assert len(calls) == 2
+    assert delays == [2.5]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("retry_after", ["120", None])
+async def test_daily_or_exhausted_rate_limit_switches_to_fallback(
+    monkeypatch,
+    retry_after,
+):
+    models = []
+    delays = []
+    primary_attempts = 0
+
+    def fake_urlopen(request, timeout):
+        nonlocal primary_attempts
+        model = json.loads(request.data.decode("utf-8"))["model"]
+        models.append(model)
+        if model == "primary":
+            primary_attempts += 1
+            headers = {"Retry-After": retry_after} if retry_after else {}
+            raise http_error(429, headers, "daily quota reached")
+        return success_response()
+
+    async def fake_sleep(seconds):
+        delays.append(seconds)
+
+    monkeypatch.setattr("src.orchestration.llm_client.urlopen", fake_urlopen)
+    client = OpenAICompatibleLLMClient(
+        model="primary",
+        fallback_models=["backup"],
+    )
+    monkeypatch.setattr(client, "_sleep", fake_sleep)
+
+    result = await client.propose("Inspect the page.")
+
+    assert result.response.proposed_status == "CONTINUE"
+    assert models[-1] == "backup"
+    if retry_after:
+        assert primary_attempts == 1
+        assert delays == []
+    else:
+        assert primary_attempts == 4
+        assert len(delays) == 3
+
+
+@pytest.mark.asyncio
+async def test_server_errors_retry_with_bounded_backoff(monkeypatch):
+    calls = 0
+    delays = []
+
+    def fake_urlopen(request, timeout):
+        nonlocal calls
+        calls += 1
+        if calls < 3:
+            raise http_error(503, message="temporarily unavailable")
+        return success_response()
+
+    async def fake_sleep(seconds):
+        delays.append(seconds)
+
+    monkeypatch.setattr("src.orchestration.llm_client.urlopen", fake_urlopen)
+    monkeypatch.setattr("src.orchestration.llm_client.random.uniform", lambda a, b: 0)
+    client = OpenAICompatibleLLMClient()
+    monkeypatch.setattr(client, "_sleep", fake_sleep)
+
+    result = await client.propose("Inspect the page.")
+
+    assert result.response.proposed_status == "CONTINUE"
+    assert calls == 3
+    assert delays == [2, 4]
+
+
+@pytest.mark.asyncio
+async def test_provider_error_message_never_exposes_api_key(monkeypatch):
+    api_key = "private-api-key-value"
+    monkeypatch.setattr(
+        "src.orchestration.llm_client.urlopen",
+        lambda request, timeout: (_ for _ in ()).throw(
+            http_error(400, message=f"invalid token {api_key}")
+        ),
+    )
+    client = OpenAICompatibleLLMClient(api_key=api_key)
+
+    with pytest.raises(RuntimeError, match="HTTP 400") as error:
+        await client.propose("Inspect the page.")
+
+    assert api_key not in str(error.value)
+    assert "[REDACTED]" in str(error.value)
+
+
+def test_fallback_models_parse_comma_separated_cli_value():
+    assert _parse_fallback_models("openai/model-a, openai/model-b") == [
+        "openai/model-a",
+        "openai/model-b",
+    ]
+    assert _parse_fallback_models(" , ") is None

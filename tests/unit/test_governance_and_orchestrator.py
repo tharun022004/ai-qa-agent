@@ -20,6 +20,7 @@ from src.execution.retry_manager import (
     RetryManager,
 )
 from src.execution.verifier import Verifier
+from src.browser.locator_engine import ObstructedElementError
 from src.models.action_log import LocatorMetadata, TokenTelemetry
 from src.models.llm_contract import LLMResponse
 from src.models.workflow import WorkflowInput
@@ -267,6 +268,18 @@ class MockOrchestratorBrowser:
         self.snapshot_manager = None
         self.extract_count = 0
         self.trigger_mutation_on_extract = False
+        self.scripts = []
+        self.revalidation_state = {
+            "count": 1,
+            "visible": True,
+            "enabled": True,
+            "obstructed": False,
+            "unobstructed": True,
+            "tag": "button",
+            "role": "button",
+            "accessible_name": "Sign In",
+            "context_container": "form#login",
+        }
 
     async def start_session(self, execution_id, headed=False):
         return "started"
@@ -282,6 +295,7 @@ class MockOrchestratorBrowser:
         return self.current_url
 
     async def execute_script(self, script, args=None):
+        self.scripts.append(script)
         if "MUTATION_VERSION" in script:
             return self.mutation_version
         if "snapshotLength" in script:
@@ -289,17 +303,7 @@ class MockOrchestratorBrowser:
         if "?.value" in script:
             return "pending"
         if "document.evaluate" in script:
-            return {
-                "count": 1,
-                "visible": True,
-                "enabled": True,
-                "obstructed": False,
-                "unobstructed": True,
-                "tag": "button",
-                "role": "button",
-                "accessible_name": "Sign In",
-                "context_container": "form#login",
-            }
+            return dict(self.revalidation_state)
         return True
 
     async def extract_dom_snapshot(self):
@@ -373,6 +377,155 @@ class MockLLMClient:
         return LLMResult(response, input_tokens=10, output_tokens=3)
 
 
+def make_test_orchestrator(browser, snapshot_manager, action_logger, llm_client):
+    return Orchestrator(
+        browser=browser,
+        snapshot_manager=snapshot_manager,
+        locator_engine=LocatorEngine(),
+        policy_engine=PolicyEngine(),
+        verifier=Verifier(browser),
+        retry_manager=RetryManager(),
+        completion_gate=CompletionGate(),
+        action_logger=action_logger,
+        llm_client=llm_client,
+        max_turns=2,
+    )
+
+
+@pytest.mark.asyncio
+async def test_pre_action_script_scrolls_and_reports_obstruction_reason(tmp_path):
+    browser = MockOrchestratorBrowser()
+    snapshot_manager = SnapshotManager()
+    browser.snapshot_manager = snapshot_manager
+    snapshot_id, _, _ = await browser.extract_dom_snapshot()
+    logger = ActionLogger(
+        "exec_scroll",
+        "scroll",
+        tmp_path / "action_log.json",
+    )
+    orchestrator = make_test_orchestrator(
+        browser,
+        snapshot_manager,
+        logger,
+        MockLLMClient(),
+    )
+
+    await orchestrator._pre_action_revalidate(snapshot_id, 0)
+
+    script = next(script for script in browser.scripts if "scrollIntoView" in script)
+    assert "behavior:'instant'" in script
+    assert "window.innerWidth" in script
+    assert "document.elementFromPoint(x,y)" in script
+    assert "obstruction_reason" in script
+
+
+@pytest.mark.asyncio
+async def test_page_settle_wait_polls_and_supports_existing_browser_stubs(tmp_path):
+    class DelayedReadyBrowser(MockOrchestratorBrowser):
+        def __init__(self):
+            super().__init__()
+            self.ready_states = ["interactive", "complete"]
+
+        async def execute_script(self, script, args=None):
+            if script == "return document.readyState;":
+                return self.ready_states.pop(0)
+            return await super().execute_script(script, args)
+
+    browser = DelayedReadyBrowser()
+    orchestrator = make_test_orchestrator(
+        browser,
+        SnapshotManager(),
+        ActionLogger("exec_settle", "settle", tmp_path / "settle.json"),
+        MockLLMClient(),
+    )
+
+    await orchestrator._wait_for_page_settle()
+
+    assert browser.ready_states == []
+
+    class UnimplementedReadyStateBrowser(MockOrchestratorBrowser):
+        async def execute_script(self, script, args=None):
+            if script == "return document.readyState;":
+                raise NotImplementedError
+            return await super().execute_script(script, args)
+
+    unimplemented = UnimplementedReadyStateBrowser()
+    stub_orchestrator = make_test_orchestrator(
+        unimplemented,
+        SnapshotManager(),
+        ActionLogger("exec_settle_stub", "settle stub", tmp_path / "stub.json"),
+        MockLLMClient(),
+    )
+
+    await stub_orchestrator._wait_for_page_settle()
+
+
+@pytest.mark.asyncio
+async def test_pre_action_overlay_still_raises_obstructed_error(tmp_path):
+    browser = MockOrchestratorBrowser()
+    browser.revalidation_state.update({
+        "obstructed": True,
+        "unobstructed": False,
+        "obstruction_reason": "Obstructed by div#modal-backdrop.overlay",
+    })
+    snapshot_manager = SnapshotManager()
+    browser.snapshot_manager = snapshot_manager
+    snapshot_id, _, _ = await browser.extract_dom_snapshot()
+    orchestrator = make_test_orchestrator(
+        browser,
+        snapshot_manager,
+        ActionLogger("exec_overlay", "overlay", tmp_path / "action_log.json"),
+        MockLLMClient(),
+    )
+
+    with pytest.raises(
+        ObstructedElementError,
+        match=r"Obstructed by div#modal-backdrop\.overlay",
+    ):
+        await orchestrator._pre_action_revalidate(snapshot_id, 0)
+
+
+@pytest.mark.asyncio
+async def test_pre_action_obstruction_is_logged_and_escalated(tmp_path):
+    browser = MockOrchestratorBrowser()
+    browser.revalidation_state.update({
+        "obstructed": True,
+        "unobstructed": False,
+        "obstruction_reason": "Obstructed by div#modal-backdrop.overlay",
+    })
+    snapshot_manager = SnapshotManager()
+    browser.snapshot_manager = snapshot_manager
+    logger = ActionLogger(
+        "exec_obstructed",
+        "obstructed",
+        tmp_path / "action_log.json",
+    )
+    orchestrator = make_test_orchestrator(
+        browser,
+        snapshot_manager,
+        logger,
+        MockLLMClient(),
+    )
+    workflow = WorkflowInput(
+        test_name="obstructed",
+        start_url="https://staging.example.com/login",
+        steps=["Sign in"],
+    )
+
+    result = await orchestrator.run(workflow)
+
+    saved = json.loads((tmp_path / "action_log.json").read_text(encoding="utf-8"))
+    assert result.status == "NEED_HUMAN"
+    assert saved["status"] == "NEED_HUMAN"
+    assert saved["steps"][0]["execution_status"] == "skipped"
+    assert saved["steps"][0]["error_category"] == "ObstructedElementError"
+    assert saved["steps"][0]["error_reason"] == (
+        "Obstructed by div#modal-backdrop.overlay"
+    )
+    assert browser.click_count == 0
+    assert browser.closed
+
+
 @pytest.mark.asyncio
 async def test_orchestrator_masks_xpaths_and_prunes_history(tmp_path):
     browser = MockOrchestratorBrowser()
@@ -412,6 +565,7 @@ async def test_orchestrator_masks_xpaths_and_prunes_history(tmp_path):
 
     assert browser.closed
     assert log.status == "CONTINUE" or log.status == "FAIL" or log.status == "COMPLETE"
+    assert log.steps[0].page_url == workflow.start_url
     assert len(llm.prompts) == 2
     assert "//@" not in "\n".join(llm.prompts)
     assert "normalize-space(" not in "\n".join(llm.prompts)
@@ -462,3 +616,343 @@ async def test_orchestrator_refreshes_snapshot_after_mutation(tmp_path):
 
     assert browser.extract_count >= 2
     assert snapshot_manager._counter >= 2
+
+
+def _planned_button(locator, label, item_context):
+    return {
+        "_locator": LocatorMetadata(
+            type="xpath",
+            value=locator,
+            stability_score="HIGH",
+            rule_tier=1,
+        ),
+        "tag": "button",
+        "role": "button",
+        "accessible_name": label,
+        "visible_label": label,
+        "context_container": "main",
+        "item_context": item_context,
+    }
+
+
+class ShiftingSnapshotBrowser(MockOrchestratorBrowser):
+    def __init__(self, snapshots, text_by_locator=None):
+        super().__init__()
+        self.snapshots = snapshots
+        self.text_by_locator = text_by_locator or {}
+        self.clicked_locators = []
+        self.asserted_locators = []
+        self.revalidation_state.update({
+            "accessible_name": "Add to cart",
+            "context_container": "main",
+        })
+
+    async def extract_dom_snapshot(self):
+        elements = self.snapshots[min(self.extract_count, len(self.snapshots) - 1)]
+        snapshot_id = self.snapshot_manager.create_snapshot(
+            elements,
+            mutation_version=self.mutation_version,
+            current_url=self.current_url,
+        )
+        self.extract_count += 1
+        if self.extract_count == 1:
+            self.mutation_version = 1
+        return (
+            snapshot_id,
+            {"snapshot_id": snapshot_id, "elements": elements},
+            {"prompt": self.snapshot_manager.format_llm_payload(
+                snapshot_id,
+                goal="Add the backpack",
+                current_url=self.current_url,
+            )},
+        )
+
+    async def click(self, by, value, timeout_ms=None):
+        self.clicked_locators.append(value)
+        self.click_count += 1
+        return "Element clicked"
+
+    async def get_element_text(self, by, value, timeout_ms=None):
+        self.asserted_locators.append(value)
+        return self.text_by_locator.get(value, "unrelated item")
+
+
+class SnapshotPlanLLMClient:
+    def __init__(self, responses):
+        self.responses = responses
+        self.prompts = []
+
+    async def propose(self, prompt):
+        self.prompts.append(prompt)
+        snapshot_id = prompt.splitlines()[0].split(": ", 1)[1]
+        response_data = dict(self.responses[min(len(self.prompts) - 1, len(self.responses) - 1)])
+        response_data["snapshot_id"] = snapshot_id
+        return LLMResult(
+            LLMResponse.model_validate(response_data),
+            input_tokens=2,
+            output_tokens=1,
+        )
+
+
+@pytest.mark.asyncio
+async def test_mid_turn_snapshot_refresh_resolves_shifted_action_and_assertion(tmp_path):
+    unrelated = _planned_button(
+        "//*[@data-testid='unrelated']",
+        "Open details",
+        "Other product",
+    )
+    target = _planned_button(
+        "//*[@data-testid='backpack-add']",
+        "Add to cart",
+        "Sauce Labs Backpack",
+    )
+    shifted_target = _planned_button(
+        "//*[@data-testid='backpack-add']",
+        "Add to cart",
+        "Sauce Labs Backpack",
+    )
+    refreshed_elements = [
+        _planned_button("//*[@data-testid='other-0']", "Open details", "Other 0"),
+        _planned_button("//*[@data-testid='other-1']", "Add to cart", "Sauce Labs Bike Light"),
+        _planned_button("//*[@data-testid='other-2']", "Open details", "Other 2"),
+        _planned_button("//*[@data-testid='other-3']", "Open details", "Other 3"),
+        shifted_target,
+    ]
+    browser = ShiftingSnapshotBrowser(
+        [[unrelated, target], refreshed_elements],
+        text_by_locator={"//*[@data-testid='backpack-add']": "Sauce Labs Backpack"},
+    )
+    snapshot_manager = SnapshotManager()
+    browser.snapshot_manager = snapshot_manager
+    llm = SnapshotPlanLLMClient([{
+        "proposed_status": "PROPOSE_DONE",
+        "actions": [{"cmd": "click", "id": 1}],
+        "assertions": [{
+            "cmd": "assert_text",
+            "id": 1,
+            "operator": "equals",
+            "expected": "Sauce Labs Backpack",
+        }],
+    }])
+    logger = ActionLogger(
+        "exec_shifted_target",
+        "shifted target",
+        tmp_path / "action_log.json",
+    )
+    orchestrator = Orchestrator(
+        browser=browser,
+        snapshot_manager=snapshot_manager,
+        locator_engine=LocatorEngine(),
+        policy_engine=PolicyEngine(),
+        verifier=Verifier(browser, timeout_seconds=0.02, poll_seconds=0),
+        retry_manager=RetryManager(),
+        completion_gate=CompletionGate(),
+        action_logger=logger,
+        llm_client=llm,
+        max_turns=2,
+    )
+    workflow = WorkflowInput(
+        test_name="shifted target",
+        start_url="https://staging.example.com/products",
+        steps=["Add the backpack"],
+        expected_assertions=["Backpack is shown"],
+    )
+
+    result = await orchestrator.run(workflow)
+
+    assert result.status == "COMPLETE"
+    assert browser.clicked_locators == ["//*[@data-testid='backpack-add']"]
+    assert browser.asserted_locators == ["//*[@data-testid='backpack-add']"]
+    assert result.steps[0].locator.value == "//*[@data-testid='backpack-add']"
+    assert result.assertions[0].locator.value == "//*[@data-testid='backpack-add']"
+    assert snapshot_manager.get_element_metadata("page_002", 4)["item_context"] == (
+        "Sauce Labs Backpack"
+    )
+
+
+@pytest.mark.asyncio
+async def test_missing_target_after_refresh_replans_without_clicking_old_index(tmp_path):
+    initial_elements = [
+        _planned_button("//*[@data-testid='other']", "Open details", "Other product"),
+        _planned_button(
+            "//*[@data-testid='backpack-add']",
+            "Add to cart",
+            "Sauce Labs Backpack",
+        ),
+    ]
+    refreshed_elements = [
+        _planned_button("//*[@data-testid='other-0']", "Open details", "Other 0"),
+        _planned_button(
+            "//*[@data-testid='bike-light-add']",
+            "Add to cart",
+            "Sauce Labs Bike Light",
+        ),
+    ]
+    browser = ShiftingSnapshotBrowser([initial_elements, refreshed_elements])
+    snapshot_manager = SnapshotManager()
+    browser.snapshot_manager = snapshot_manager
+    llm = SnapshotPlanLLMClient([
+        {
+            "proposed_status": "CONTINUE",
+            "actions": [{"cmd": "click", "id": 1}],
+        },
+        {"proposed_status": "PROPOSE_DONE"},
+    ])
+    logger = ActionLogger(
+        "exec_missing_target",
+        "missing target",
+        tmp_path / "action_log.json",
+    )
+    orchestrator = Orchestrator(
+        browser=browser,
+        snapshot_manager=snapshot_manager,
+        locator_engine=LocatorEngine(),
+        policy_engine=PolicyEngine(),
+        verifier=Verifier(browser, timeout_seconds=0.02, poll_seconds=0),
+        retry_manager=RetryManager(),
+        completion_gate=CompletionGate(),
+        action_logger=logger,
+        llm_client=llm,
+        max_turns=2,
+    )
+    workflow = WorkflowInput(
+        test_name="missing target",
+        start_url="https://staging.example.com/products",
+        steps=["Add the backpack"],
+    )
+
+    await orchestrator.run(workflow)
+
+    assert browser.clicked_locators == []
+    assert len(llm.prompts) == 2
+    assert "page_002" in llm.prompts[1]
+    assert "re-plan against the refreshed snapshot" in llm.prompts[1]
+
+
+@pytest.mark.asyncio
+async def test_assert_visible_with_none_operator_and_expected_uses_defaults(tmp_path):
+    class VisibleAssertionBrowser(MockOrchestratorBrowser):
+        async def execute_script(self, script, args=None):
+            if "getBoundingClientRect().width > 0" in script:
+                return True
+            return await super().execute_script(script, args)
+
+    class VisibleAssertionLLM:
+        async def propose(self, prompt):
+            snapshot_id = prompt.splitlines()[0].split(": ", 1)[1]
+            response = LLMResponse.model_validate({
+                "snapshot_id": snapshot_id,
+                "proposed_status": "PROPOSE_DONE",
+                "actions": [{"cmd": "click", "id": 0}],
+                "assertions": [{
+                    "cmd": "assert_visible",
+                    "id": 0,
+                    "operator": None,
+                }],
+            })
+            return LLMResult(response, input_tokens=1, output_tokens=1)
+
+    browser = VisibleAssertionBrowser()
+    snapshot_manager = SnapshotManager()
+    browser.snapshot_manager = snapshot_manager
+    logger = ActionLogger(
+        "exec_visible_default",
+        "visible default",
+        tmp_path / "action_log.json",
+    )
+    orchestrator = make_test_orchestrator(
+        browser,
+        snapshot_manager,
+        logger,
+        VisibleAssertionLLM(),
+    )
+    assert orchestrator._assertion_operator_and_expected({
+        "cmd": "assert_visible",
+        "operator": None,
+        "expected": None,
+    }) == ("equals", True)
+    workflow = WorkflowInput(
+        test_name="visible default",
+        start_url="https://staging.example.com/login",
+        steps=["Sign in"],
+        expected_assertions=["Sign in is visible"],
+    )
+
+    result = await orchestrator.run(workflow)
+
+    assert result.status == "COMPLETE"
+    assert result.assertions[0].operator == "equals"
+    assert result.assertions[0].passed is True
+    assert browser.click_count == 1
+
+
+@pytest.mark.asyncio
+async def test_navigation_action_and_destination_assertion_keep_page_ownership(tmp_path):
+    browser = MockOrchestratorBrowser()
+    snapshot_manager = SnapshotManager()
+    browser.snapshot_manager = snapshot_manager
+    llm = SnapshotPlanLLMClient([{
+        "proposed_status": "PROPOSE_DONE",
+        "actions": [{"cmd": "click", "id": 0}],
+        "assertions": [{
+            "cmd": "assert_url",
+            "operator": "equals",
+            "expected": "https://staging.example.com/orders",
+        }],
+    }])
+    logger = ActionLogger(
+        "exec_navigation_page_ownership",
+        "navigation page ownership",
+        tmp_path / "action_log.json",
+    )
+    orchestrator = make_test_orchestrator(
+        browser,
+        snapshot_manager,
+        logger,
+        llm,
+    )
+    workflow = WorkflowInput(
+        test_name="navigation page ownership",
+        start_url="https://staging.example.com/login",
+        steps=["Sign in"],
+        expected_assertions=["Orders page opens"],
+    )
+
+    result = await orchestrator.run(workflow)
+
+    assert result.status == "COMPLETE"
+    assert result.steps[0].page_url == "https://staging.example.com/login"
+    assert result.assertions[0].page_url == "https://staging.example.com/orders"
+    assert sum(
+        "return document.readyState;" in script for script in browser.scripts
+    ) >= 2
+
+
+@pytest.mark.asyncio
+async def test_unhandled_run_error_persists_fail_status_and_propagates(tmp_path):
+    class FailingLLM:
+        async def propose(self, prompt):
+            raise RuntimeError("LLM transport failed")
+
+    browser = MockOrchestratorBrowser()
+    snapshot_manager = SnapshotManager()
+    browser.snapshot_manager = snapshot_manager
+    log_path = tmp_path / "action_log.json"
+    orchestrator = make_test_orchestrator(
+        browser,
+        snapshot_manager,
+        ActionLogger("exec_run_error", "run error", log_path),
+        FailingLLM(),
+    )
+    workflow = WorkflowInput(
+        test_name="run error",
+        start_url="https://staging.example.com/login",
+        steps=["Sign in"],
+    )
+
+    with pytest.raises(RuntimeError, match="LLM transport failed"):
+        await orchestrator.run(workflow)
+
+    saved = json.loads(log_path.read_text(encoding="utf-8"))
+    assert saved["status"] == "FAIL"
+    assert browser.closed is True
