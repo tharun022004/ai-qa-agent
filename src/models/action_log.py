@@ -25,6 +25,7 @@ class VerifiedActionStep(BaseModel):
     verification_status: Literal["passed", "failed", "not_checked"]
     retry_count: int = Field(default=0, ge=0)
     timestamp: datetime
+    error_category: str | None = None
 
 
 class AssertionRecord(BaseModel):
@@ -63,3 +64,4 @@ class WorkflowExecutionLog(BaseModel):
     steps: list[VerifiedActionStep] = Field(default_factory=list)
     assertions: list[AssertionRecord] = Field(default_factory=list)
     token_telemetry: TokenTelemetry = Field(default_factory=TokenTelemetry)
+    workflow_id: str | None = None

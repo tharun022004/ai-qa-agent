@@ -1,0 +1,100 @@
+from __future__ import annotations
+
+import json
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Iterable, Mapping
+
+from src.execution.policy_engine import SecretRedactor
+from src.models.action_log import (
+    AssertionRecord,
+    LocatorMetadata,
+    TokenTelemetry,
+    VerifiedActionStep,
+    WorkflowExecutionLog,
+)
+
+
+class ActionLogger:
+    def __init__(
+        self,
+        execution_id: str,
+        test_name: str,
+        output_path: str | Path = "logs/action_log.json",
+        workflow_id: str | None = None,
+        redactor: SecretRedactor | None = None,
+    ) -> None:
+        self.execution_id = execution_id
+        self.test_name = test_name
+        self.workflow_id = workflow_id
+        self.output_path = Path(output_path)
+        self.redactor = redactor or SecretRedactor()
+        self.steps: list[VerifiedActionStep] = []
+        self.assertions: list[AssertionRecord] = []
+        self.token_telemetry = TokenTelemetry()
+
+    def record_step(
+        self,
+        step_id: int,
+        snapshot_id: str,
+        page_url: str,
+        action: str,
+        locator: LocatorMetadata,
+        execution_status: str = "success",
+        verification_status: str = "passed",
+        retry_count: int = 0,
+        error_category: str | None = None,
+    ) -> VerifiedActionStep:
+        step = VerifiedActionStep(
+            step_id=step_id,
+            snapshot_id=snapshot_id,
+            page_url=self.redactor.redact(page_url),
+            action=action,
+            locator=locator,
+            execution_status=execution_status,
+            verification_status=verification_status,
+            retry_count=retry_count,
+            timestamp=datetime.now(timezone.utc),
+            error_category=self.redactor.redact(error_category) if error_category else None,
+        )
+        self.steps.append(step)
+        return step
+
+    def record_assertion(self, assertion: Mapping[str, Any]) -> AssertionRecord:
+        record = AssertionRecord(
+            step_id=int(assertion["step_id"]),
+            cmd=assertion["cmd"],
+            operator=assertion["operator"],
+            expected=self.redactor.redact(assertion["expected"]),
+            actual=self.redactor.redact(assertion.get("actual")),
+            passed=bool(assertion["passed"]),
+        )
+        self.assertions.append(record)
+        return record
+
+    def update_telemetry(self, telemetry: TokenTelemetry) -> None:
+        self.token_telemetry = telemetry
+
+    def build_log(
+        self,
+        status: str = "RUNNING",
+    ) -> WorkflowExecutionLog:
+        return WorkflowExecutionLog(
+            execution_id=self.execution_id,
+            test_name=self.test_name,
+            status=status,
+            steps=self.steps,
+            assertions=self.assertions,
+            token_telemetry=self.token_telemetry,
+            workflow_id=self.workflow_id,
+        )
+
+    def save(self, status: str = "RUNNING") -> WorkflowExecutionLog:
+        log = self.build_log(status)
+        payload = self.redactor.redact(log.model_dump(mode="json"))
+        self.output_path.parent.mkdir(parents=True, exist_ok=True)
+        self.output_path.write_text(
+            json.dumps(payload, indent=2, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        return log
