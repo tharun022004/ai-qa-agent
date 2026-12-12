@@ -1,0 +1,65 @@
+from datetime import datetime
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict, Field
+
+
+class LocatorMetadata(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    type: Literal["xpath", "css", "id", "name"] = "xpath"
+    value: str = Field(min_length=1)
+    stability_score: Literal["HIGH", "MEDIUM", "LOW"]
+    rule_tier: int = Field(ge=1, le=8)
+
+
+class VerifiedActionStep(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    step_id: int = Field(ge=1)
+    snapshot_id: str = Field(min_length=1)
+    page_url: str = Field(min_length=1)
+    action: Literal["click", "fill", "select"]
+    locator: LocatorMetadata
+    execution_status: Literal["success", "failure", "skipped"]
+    verification_status: Literal["passed", "failed", "not_checked"]
+    retry_count: int = Field(default=0, ge=0)
+    timestamp: datetime
+
+
+class AssertionRecord(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    step_id: int = Field(ge=1)
+    cmd: Literal[
+        "assert_visible",
+        "assert_text",
+        "assert_url",
+        "assert_attribute",
+        "assert_count",
+        "assert_value",
+    ]
+    operator: Literal["equals", "contains", "gte", "lte", "regex", "not_visible"]
+    expected: str | int | float
+    actual: str | int | float | None = None
+    passed: bool
+
+
+class TokenTelemetry(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    input_tokens: int = Field(default=0, ge=0)
+    output_tokens: int = Field(default=0, ge=0)
+    llm_calls: int = Field(default=0, ge=0)
+    retry_tokens: int = Field(default=0, ge=0)
+
+
+class WorkflowExecutionLog(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    execution_id: str = Field(min_length=1)
+    test_name: str = Field(min_length=1)
+    status: Literal["RUNNING", "COMPLETE", "FAIL", "NEED_HUMAN"]
+    steps: list[VerifiedActionStep] = Field(default_factory=list)
+    assertions: list[AssertionRecord] = Field(default_factory=list)
+    token_telemetry: TokenTelemetry = Field(default_factory=TokenTelemetry)

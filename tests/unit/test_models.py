@@ -1,0 +1,246 @@
+import json
+from datetime import datetime, timezone
+from pathlib import Path
+
+import pytest
+from pydantic import ValidationError
+
+from config.settings import (
+    ALLOWED_DOMAINS,
+    MCP_SERVER_COMMAND,
+    TIMEOUT_DEFAULTS,
+    load_settings,
+)
+from src.models.action_log import (
+    AssertionRecord,
+    LocatorMetadata,
+    TokenTelemetry,
+    VerifiedActionStep,
+    WorkflowExecutionLog,
+)
+from src.models.ir import IRAssertion, IRStep, TestWorkflowIR
+from src.models.llm_contract import LLMResponse
+from src.models.workflow import WorkflowInput
+
+
+def test_valid_workflow_input_contract():
+    workflow = WorkflowInput(
+        test_name="verify_login",
+        start_url="https://staging.example.com/login",
+        steps=["Sign in", "Verify dashboard"],
+        value_refs=["QA_EMAIL", "QA_PASSWORD"],
+        expected_assertions=["URL contains /dashboard"],
+    )
+
+    assert workflow.test_name == "verify_login"
+    assert workflow.value_refs == ["QA_EMAIL", "QA_PASSWORD"]
+
+
+def test_valid_llm_response_contract():
+    response = LLMResponse.model_validate(
+        {
+            "snapshot_id": "page_001",
+            "proposed_status": "CONTINUE",
+            "actions": [
+                {"cmd": "fill", "id": 0, "value_ref": "QA_EMAIL"},
+                {"cmd": "fill", "id": 1, "value_ref": "QA_PASSWORD"},
+                {"cmd": "click", "id": 2},
+            ],
+            "assertions": [
+                {"cmd": "assert_url", "operator": "contains", "expected": "/dashboard"}
+            ],
+        }
+    )
+
+    assert response.snapshot_id == "page_001"
+    assert len(response.actions) == 3
+    assert len(response.assertions) == 1
+
+
+@pytest.mark.parametrize("status", ["DONE", "COMPLETE", "complete", "done"])
+def test_llm_response_rejects_unauthorized_status(status):
+    with pytest.raises(ValidationError):
+        LLMResponse.model_validate(
+            {"snapshot_id": "page_001", "proposed_status": status}
+        )
+
+
+def test_llm_response_rejects_missing_snapshot_id():
+    with pytest.raises(ValidationError, match="snapshot_id"):
+        LLMResponse.model_validate({"proposed_status": "CONTINUE"})
+
+
+def test_llm_response_rejects_unknown_command():
+    with pytest.raises(ValidationError):
+        LLMResponse.model_validate(
+            {
+                "snapshot_id": "page_001",
+                "proposed_status": "CONTINUE",
+                "actions": [{"cmd": "navigate", "url": "/orders"}],
+            }
+        )
+
+
+@pytest.mark.parametrize("extra_field", ["idempotent", "thought"])
+def test_llm_response_rejects_extra_authority_fields(extra_field):
+    payload = {
+        "snapshot_id": "page_001",
+        "proposed_status": "CONTINUE",
+        "actions": [{"cmd": "click", "id": 2}],
+        extra_field: True if extra_field == "idempotent" else "Reasoning",
+    }
+
+    with pytest.raises(ValidationError):
+        LLMResponse.model_validate(payload)
+
+
+def test_llm_action_rejects_extra_fields():
+    with pytest.raises(ValidationError):
+        LLMResponse.model_validate(
+            {
+                "snapshot_id": "page_001",
+                "proposed_status": "CONTINUE",
+                "actions": [{"cmd": "click", "id": 2, "idempotent": True}],
+            }
+        )
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {
+            "snapshot_id": "page_001",
+            "proposed_status": "CONTINUE",
+            "actions": [{"cmd": "fill", "id": 0, "value_ref": "{{password}}"}],
+        },
+        {
+            "snapshot_id": "page_001",
+            "proposed_status": "CONTINUE",
+            "actions": [{"cmd": "select", "id": 0, "value": "{{status}}"}],
+        },
+    ],
+)
+def test_llm_response_rejects_raw_secret_templates(payload):
+    with pytest.raises(ValidationError):
+        LLMResponse.model_validate(payload)
+
+
+def test_workflow_input_rejects_raw_secret_templates():
+    with pytest.raises(ValidationError):
+        WorkflowInput(
+            test_name="login",
+            start_url="https://staging.example.com/login",
+            steps=["Enter {{password}}"],
+        )
+
+
+def test_workflow_input_rejects_allowed_domains_field():
+    with pytest.raises(ValidationError):
+        WorkflowInput.model_validate(
+            {
+                "test_name": "login",
+                "start_url": "https://staging.example.com/login",
+                "steps": ["Sign in"],
+                "allowed_domains": ["staging.example.com"],
+            }
+        )
+
+
+def test_workflow_input_rejects_invalid_value_ref_name():
+    with pytest.raises(ValidationError):
+        WorkflowInput(
+            test_name="login",
+            start_url="https://staging.example.com/login",
+            steps=["Sign in"],
+            value_refs=["lowercase-secret"],
+        )
+
+
+def test_trusted_config_is_valid_and_pinned():
+    settings = load_settings()
+
+    assert settings.allowed_domains == ALLOWED_DOMAINS
+    assert settings.mcp_server_command == MCP_SERVER_COMMAND
+    assert MCP_SERVER_COMMAND == [
+        "npx",
+        "-y",
+        "@angiejones/mcp-selenium@0.2.3",
+    ]
+    assert settings.timeout_defaults == TIMEOUT_DEFAULTS
+    assert settings.is_url_allowed("https://staging.example.com/login")
+    assert not settings.is_url_allowed("https://evil.example/login")
+
+
+def test_locator_rules_have_eight_tiers():
+    config_path = Path("config/locator_rules.json")
+    rules = json.loads(config_path.read_text(encoding="utf-8"))
+
+    assert len(rules["priority"]) == 8
+    assert rules["priority"][0] == "data-testid"
+    assert rules["priority"][7] == "normalized_text"
+
+
+def test_action_log_and_ir_contracts_validate():
+    locator = LocatorMetadata(
+        type="xpath",
+        value="//button[@data-testid='submit']",
+        stability_score="HIGH",
+        rule_tier=1,
+    )
+    step = VerifiedActionStep(
+        step_id=1,
+        snapshot_id="page_001",
+        page_url="https://staging.example.com/orders",
+        action="click",
+        locator=locator,
+        execution_status="success",
+        verification_status="passed",
+        retry_count=0,
+        timestamp=datetime.now(timezone.utc),
+    )
+    assertion = AssertionRecord(
+        step_id=1,
+        cmd="assert_count",
+        operator="gte",
+        expected=1,
+        actual=3,
+        passed=True,
+    )
+    log = WorkflowExecutionLog(
+        execution_id="exec_001",
+        test_name="verify_orders",
+        status="COMPLETE",
+        steps=[step],
+        assertions=[assertion],
+        token_telemetry=TokenTelemetry(input_tokens=10, output_tokens=5, llm_calls=1),
+    )
+
+    ir = TestWorkflowIR(
+        test_name="verify_orders",
+        pages=["OrdersPage"],
+        components=["OrdersFilterBar"],
+        steps=[
+            IRStep(
+                step_id=1,
+                page="OrdersPage",
+                component="OrdersFilterBar",
+                action="click",
+                locator_ref="submit_filter",
+            )
+        ],
+        assertions=[
+            IRAssertion(
+                step_id=1,
+                page="OrdersPage",
+                component="OrdersFilterBar",
+                cmd="assert_count",
+                locator_ref="pending_order_rows",
+                operator="gte",
+                expected=1,
+            )
+        ],
+        environment_secret_refs=["QA_PASSWORD"],
+    )
+
+    assert log.status == "COMPLETE"
+    assert ir.steps[0].locator_ref == "submit_filter"
