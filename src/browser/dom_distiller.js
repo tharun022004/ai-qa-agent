@@ -53,6 +53,9 @@
     }
     if (tag === "input") {
       var type = (element.getAttribute("type") || "text").toLowerCase();
+      if (["button", "submit", "reset"].indexOf(type) !== -1) {
+        return "button";
+      }
       if (type === "checkbox") {
         return "checkbox";
       }
@@ -76,6 +79,12 @@
   }
 
   function getLabel(element) {
+    var tag = element.tagName.toLowerCase();
+    var inputType = tag === "input"
+      ? (element.getAttribute("type") || "text").toLowerCase()
+      : "";
+    var isInputButton = tag === "input" &&
+      ["button", "submit", "reset"].indexOf(inputType) !== -1;
     var ariaLabel = normalizedText(element.getAttribute("aria-label"));
     if (ariaLabel) {
       return ariaLabel;
@@ -88,6 +97,22 @@
       }).filter(Boolean);
       if (labels.length) {
         return labels.join(" ");
+      }
+    }
+    if (isInputButton) {
+      var value = normalizedText(element.getAttribute("value"));
+      if (value) {
+        return value;
+      }
+      var buttonTitle = normalizedText(element.getAttribute("title"));
+      if (buttonTitle) {
+        return buttonTitle;
+      }
+      if (inputType === "submit") {
+        return "Submit";
+      }
+      if (inputType === "reset") {
+        return "Reset";
       }
     }
     if (element.labels && element.labels.length) {
@@ -209,6 +234,7 @@
       banner: "header",
       navigation: "nav",
       main: "main",
+      complementary: "sidebar",
       contentinfo: "footer"
     };
     var node = element;
@@ -217,13 +243,87 @@
       if (["header", "nav", "main", "footer"].indexOf(tag) !== -1) {
         return tag;
       }
+      if (tag === "aside") {
+        return "sidebar";
+      }
       var role = normalizedText(node.getAttribute("role")).toLowerCase();
       if (roleLandmarks[role]) {
         return roleLandmarks[role];
       }
+      var classes = Array.prototype.slice.call(node.classList || [])
+        .map(function (className) {
+          return className.toLowerCase();
+        });
+      if (classes.some(function (className) {
+        return /sidebar|category-navigation|block-category-navigation/.test(className);
+      })) {
+        return "sidebar";
+      }
+      if (classes.some(function (className) {
+        return /top-menu|header-menu|primary-menu|main-menu|navigation/.test(className);
+      })) {
+        return "nav";
+      }
+      if (classes.some(function (className) {
+        return /footer|tag-cloud/.test(className);
+      })) {
+        return "footer";
+      }
+      if (classes.some(function (className) {
+        return /header/.test(className);
+      })) {
+        return "header";
+      }
       node = node.parentElement;
     }
     return "";
+  }
+
+  function installNavigationProtection() {
+    if (window.__AI_QA_NAVIGATION_PROTECTION_INSTALLED__) {
+      return;
+    }
+    var allowedDomains = Array.isArray(window.__AI_QA_ALLOWED_DOMAINS__)
+      ? window.__AI_QA_ALLOWED_DOMAINS__.map(function (domain) {
+        return String(domain).toLowerCase();
+      })
+      : [];
+
+    document.addEventListener("click", function (event) {
+      var target = event.target;
+      if (target && target.nodeType !== 1) {
+        target = target.parentElement;
+      }
+      var anchor = target && target.closest ? target.closest("a[href]") : null;
+      if (!anchor) {
+        return;
+      }
+
+      var href = normalizedText(anchor.getAttribute("href"));
+      if (!href || href.charAt(0) === "#") {
+        return;
+      }
+
+      var allowed = false;
+      try {
+        var destination = new URL(href, window.location.href);
+        allowed = (
+          (destination.protocol === "http:" || destination.protocol === "https:") &&
+          (
+            destination.origin === window.location.origin ||
+            allowedDomains.indexOf(destination.hostname.toLowerCase()) !== -1
+          )
+        );
+      } catch (error) {
+        allowed = false;
+      }
+
+      if (!allowed) {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+      }
+    }, true);
+    window.__AI_QA_NAVIGATION_PROTECTION_INSTALLED__ = true;
   }
 
   function isDynamicId(id) {
@@ -258,6 +358,79 @@
     }
   }
 
+  function isStableStructuralClass(className) {
+    if (
+      !className ||
+      isDynamicId(className) ||
+      /(?:__|--)[A-Za-z0-9_-]{5,}$/.test(className)
+    ) {
+      return false;
+    }
+    return /^(?:header|top|nav|main|aside|sidebar|side|footer|category|content|block)(?:[-_][A-Za-z0-9]+)+$|^sidebar$/i
+      .test(className);
+  }
+
+  function scopedLabelLocator(element, label) {
+    var tag = element.tagName.toLowerCase();
+    var labelLiteral = escapeXPathLiteral(label);
+    var target = "//" + tag + "[normalize-space(.)=" + labelLiteral +
+      " or @aria-label=" + labelLiteral + "]";
+    var ancestor = element.parentElement;
+    var depth = 0;
+
+    while (
+      ancestor &&
+      ancestor !== document.documentElement &&
+      depth < 12
+    ) {
+      var tagName = ancestor.tagName.toLowerCase();
+      var ancestorCandidates = [];
+      if (ancestor.id && !isDynamicId(ancestor.id)) {
+        ancestorCandidates.push(
+          "//*[@id=" + escapeXPathLiteral(ancestor.id) + "]"
+        );
+      }
+      Array.prototype.forEach.call(ancestor.classList || [], function (className) {
+        if (isStableStructuralClass(className)) {
+          ancestorCandidates.push(
+            "//" + tagName +
+            "[contains(concat(' ',normalize-space(@class),' ')," +
+            escapeXPathLiteral(" " + className + " ") + ")]"
+          );
+        }
+      });
+      if (["header", "nav", "main", "aside", "footer"].indexOf(tagName) !== -1) {
+        ancestorCandidates.push("//" + tagName);
+      }
+      var role = normalizedText(ancestor.getAttribute("role")).toLowerCase();
+      if (["banner", "navigation", "main", "complementary", "contentinfo"].indexOf(role) !== -1) {
+        ancestorCandidates.push(
+          "//*[@role=" + escapeXPathLiteral(role) + "]"
+        );
+      }
+
+      for (var index = 0; index < ancestorCandidates.length; index += 1) {
+        var ancestorXPath = ancestorCandidates[index];
+        if (evaluateCount(ancestorXPath) !== 1) {
+          continue;
+        }
+        var scopedXPath = ancestorXPath + target;
+        if (evaluateCount(scopedXPath) === 1) {
+          return {
+            type: "label",
+            rule_tier: 6,
+            stability_score: "MEDIUM",
+            value: scopedXPath,
+            match_count: 1
+          };
+        }
+      }
+      ancestor = ancestor.parentElement;
+      depth += 1;
+    }
+    return null;
+  }
+
   function buildLocator(element) {
     var tag = element.tagName.toLowerCase();
     var role = getRole(element);
@@ -267,6 +440,11 @@
     var id = element.id;
     var name = element.getAttribute("name");
     var placeholder = element.getAttribute("placeholder");
+    var inputType = tag === "input"
+      ? (element.getAttribute("type") || "text").toLowerCase()
+      : "";
+    var inputButton = tag === "input" &&
+      ["button", "submit", "reset"].indexOf(inputType) !== -1;
 
     var candidates = [];
     if (testId) {
@@ -294,12 +472,34 @@
       });
     }
     if (role && accessibleName) {
+      var roleNameValue = "//" + tag + "[@role=" +
+        escapeXPathLiteral(role) + " and @aria-label=" +
+        escapeXPathLiteral(accessibleName) + "]";
+      if (inputButton) {
+        var inputNameMatch = "@aria-label=" +
+          escapeXPathLiteral(accessibleName) + " or @value=" +
+          escapeXPathLiteral(accessibleName) + " or @title=" +
+          escapeXPathLiteral(accessibleName);
+        if (
+          inputType === "submit" &&
+          accessibleName === "Submit"
+        ) {
+          inputNameMatch +=
+            " or (not(@aria-label) and not(@aria-labelledby) " +
+            "and not(@value) and not(@title))";
+        } else if (inputType === "reset" && accessibleName === "Reset") {
+          inputNameMatch +=
+            " or (not(@aria-label) and not(@aria-labelledby) " +
+            "and not(@value) and not(@title))";
+        }
+        roleNameValue = "//input[@type=" +
+          escapeXPathLiteral(inputType) + " and (" + inputNameMatch + ")]";
+      }
       candidates.push({
         type: "role_accessible_name",
         rule_tier: 4,
         stability_score: "MEDIUM",
-        value: "//" + tag + "[@role=" + escapeXPathLiteral(role) +
-          " and @aria-label=" + escapeXPathLiteral(accessibleName) + "]"
+        value: roleNameValue
       });
     }
     if (name) {
@@ -311,13 +511,17 @@
       });
     }
     if (accessibleName) {
+      var labelMatch = "normalize-space(.)=" +
+        escapeXPathLiteral(accessibleName) + " or @aria-label=" +
+        escapeXPathLiteral(accessibleName);
+      if (inputButton) {
+        labelMatch += " or @value=" + escapeXPathLiteral(accessibleName);
+      }
       candidates.push({
         type: "label",
         rule_tier: 6,
         stability_score: "MEDIUM",
-        value: "//" + tag + "[normalize-space(.)=" +
-          escapeXPathLiteral(accessibleName) + " or @aria-label=" +
-          escapeXPathLiteral(accessibleName) + "]"
+        value: "//" + tag + "[" + labelMatch + "]"
       });
     }
     if (placeholder) {
@@ -340,8 +544,16 @@
 
     for (var index = 0; index < candidates.length; index += 1) {
       var candidate = candidates[index];
-      if (evaluateCount(candidate.value) === 1) {
+      var matchCount = evaluateCount(candidate.value);
+      if (matchCount === 1) {
+        candidate.match_count = matchCount;
         return candidate;
+      }
+      if (candidate.rule_tier === 6 && matchCount > 1) {
+        var scopedCandidate = scopedLabelLocator(element, accessibleName);
+        if (scopedCandidate) {
+          return scopedCandidate;
+        }
       }
     }
     return null;
@@ -467,15 +679,20 @@
         item_context: getItemContext(element, accessibleName),
         context_container: getContextContainer(element),
         landmark: getLandmark(element),
+        href: element.tagName.toLowerCase() === "a"
+          ? element.getAttribute("href")
+          : null,
         "data-testid": element.getAttribute("data-testid"),
         "data-cy": element.getAttribute("data-cy"),
         id_attribute: element.id || null,
         name: element.getAttribute("name"),
+        type: element.getAttribute("type"),
         placeholder: element.getAttribute("placeholder"),
         normalized_text: normalizedText(element.textContent),
         locator_type: "xpath",
         locator: locator.value,
         rule_tier: locator.rule_tier,
+        match_count: locator.match_count,
         stability_score: locator.stability_score,
         visible: true,
         enabled: true,
@@ -573,6 +790,7 @@
     readMutationSignal: readMutationSignal
   };
 
+  installNavigationProtection();
   installMutationObserver();
   return distill();
 })();

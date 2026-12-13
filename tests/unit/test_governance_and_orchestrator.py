@@ -21,6 +21,7 @@ from src.execution.retry_manager import (
 )
 from src.execution.verifier import Verifier
 from src.browser.locator_engine import ObstructedElementError
+from src.browser.mcp_client import TimeoutAdapterError
 from src.models.action_log import LocatorMetadata, TokenTelemetry
 from src.models.llm_contract import LLMResponse
 from src.models.workflow import WorkflowInput
@@ -113,17 +114,99 @@ def test_deterministic_risk_classification(text, expected):
     assert engine.classify_action(action, metadata) == expected
 
 
+def test_ambiguous_click_fails_closed_as_state_changing():
+    assert PolicyEngine().classify_action(
+        {"cmd": "click", "id": 0},
+        {"tag": "button", "role": "button", "accessible_name": "Continue"},
+    ) == "state_changing"
+
+
+def test_verified_same_origin_navigation_link_is_read_only():
+    engine = PolicyEngine()
+
+    assert engine.classify_action(
+        {"cmd": "click", "id": 0},
+        {
+            "tag": "a",
+            "role": "link",
+            "accessible_name": "Inventory",
+            "href": "../inventory",
+            "current_url": "https://staging.example.com/login",
+        },
+    ) == "read_only"
+
+
+@pytest.mark.parametrize(
+    "label,expected",
+    [
+        ("Delete account", "destructive"),
+        ("Logout", "state_changing"),
+        ("Submit form", "state_changing"),
+    ],
+)
+def test_high_risk_anchor_labels_override_safe_navigation_classification(
+    label,
+    expected,
+):
+    assert PolicyEngine().classify_action(
+        {"cmd": "click", "id": 0},
+        {
+            "tag": "a",
+            "role": "link",
+            "accessible_name": label,
+            "href": "/next",
+            "current_url": "https://staging.example.com/",
+        },
+    ) == expected
+
+
+def test_link_destinations_resolve_and_reject_untrusted_schemes_or_hosts():
+    engine = PolicyEngine()
+    current_url = "https://staging.example.com/account/profile"
+
+    assert engine.validate_link_destination(current_url, "../orders") == (
+        "https://staging.example.com/orders"
+    )
+    assert engine.validate_link_destination(current_url, "#details") == (
+        "https://staging.example.com/account/profile#details"
+    )
+    assert engine.validate_link_destination(current_url, "") == current_url
+    assert engine.validate_link_destination(
+        current_url,
+        "https://www.saucedemo.com/inventory.html",
+    ) == "https://www.saucedemo.com/inventory.html"
+
+    for href in (
+        "https://evil.example.net/",
+        "javascript:alert(1)",
+        "data:text/html,hi",
+        "file:///etc/passwd",
+    ):
+        with pytest.raises(DomainNotAllowedError):
+            engine.validate_link_destination(current_url, href)
+
+
 @pytest.mark.parametrize("risk", ["state_changing", "destructive"])
 def test_risk_blocks_automatic_retry(risk):
     manager = RetryManager(max_retries=3)
-    decision = manager.decide(risk, "confirmed_failed", 0, "stale element")
+    decision = manager.decide(
+        risk,
+        "dispatched_outcome_confirmed",
+        0,
+        "stale element",
+    )
     assert not decision.allowed
     assert decision.escalation in {"FAIL", "NEED_HUMAN"}
 
 
 def test_unknown_outcome_blocks_retry():
     manager = RetryManager()
-    decision = manager.decide("reversible_ui", "unknown_outcome", 0, "timeout")
+    decision = manager.decide(
+        "reversible_ui",
+        "dispatched_outcome_unknown",
+        0,
+        "timeout",
+    )
     assert not decision.allowed
     assert decision.escalation == "NEED_HUMAN"
 
@@ -132,17 +215,23 @@ def test_bounded_safe_retry_recovers_stale_read_only():
     manager = RetryManager(max_retries=2)
     decision = manager.decide(
         "read_only",
-        "confirmed_failed",
+        "dispatched_outcome_confirmed",
         0,
         category=ErrorCategory.STALE_ELEMENT,
     )
     assert decision.allowed
     assert manager.decide(
         "read_only",
-        "confirmed_failed",
+        "dispatched_outcome_confirmed",
         2,
         category=ErrorCategory.STALE_ELEMENT,
     ).allowed is False
+    assert manager.decide(
+        "read_only",
+        "never_dispatched",
+        0,
+        category=ErrorCategory.TIMEOUT,
+    ).allowed
 
 
 class MockBrowser:
@@ -420,6 +509,170 @@ async def test_pre_action_script_scrolls_and_reports_obstruction_reason(tmp_path
 
 
 @pytest.mark.asyncio
+async def test_select_action_accepts_multiline_live_accessible_name(tmp_path):
+    class SelectBrowser(MockOrchestratorBrowser):
+        def __init__(self):
+            super().__init__()
+            self.select_count = 0
+            self.revalidation_state = {
+                "count": 1,
+                "visible": True,
+                "enabled": True,
+                "obstructed": False,
+                "unobstructed": True,
+                "tag": "select",
+                "role": "combobox",
+                "accessible_name": "Position\nName: A to Z",
+                "context_container": "form#sorting",
+            }
+
+        async def execute_script(self, script, args=None):
+            self.scripts.append(script)
+            if script == "return document.readyState;":
+                return "complete"
+            if "window.__AI_QA_MUTATION_VERSION__" in script:
+                return self.mutation_version
+            if "tagName.toLowerCase()==='select'" in script:
+                self.select_count += 1
+                return "Selected"
+            if "document.evaluate" in script:
+                return dict(self.revalidation_state)
+            return True
+
+        async def extract_dom_snapshot(self):
+            self.extract_count += 1
+            elements = [{
+                "_locator": LocatorMetadata(
+                    type="xpath",
+                    value="//select[@name='products-orderby']",
+                    stability_score="MEDIUM",
+                    rule_tier=5,
+                ),
+                "tag": "select",
+                "role": "combobox",
+                "accessible_name": "Position Name: A to Z",
+                "visible_label": "Position Name: A to Z",
+                "context_container": "form#sorting",
+                "name": "products-orderby",
+                "locator_type": "xpath",
+                "locator": "//select[@name='products-orderby']",
+                "rule_tier": 5,
+                "stability_score": "MEDIUM",
+                "match_count": 1,
+            }]
+            snapshot_id = self.snapshot_manager.create_snapshot(
+                elements,
+                mutation_version=self.mutation_version,
+                current_url=self.current_url,
+            )
+            payload = {"snapshot_id": snapshot_id, "elements": elements}
+            prompt = self.snapshot_manager.format_llm_payload(
+                snapshot_id,
+                goal="Sort products",
+                current_url=self.current_url,
+            )
+            return snapshot_id, payload, {"prompt": prompt}
+
+    class SelectLLM:
+        async def propose(self, prompt):
+            snapshot_id = prompt.splitlines()[0].split(": ", 1)[1]
+            response = LLMResponse.model_validate({
+                "snapshot_id": snapshot_id,
+                "proposed_status": "PROPOSE_DONE",
+                "actions": [{
+                    "cmd": "select",
+                    "id": 0,
+                    "value": "Position Name: Z to A",
+                }],
+                "assertions": [],
+            })
+            return LLMResult(response, 1, 1)
+
+    browser = SelectBrowser()
+    snapshot_manager = SnapshotManager()
+    browser.snapshot_manager = snapshot_manager
+    orchestrator = make_test_orchestrator(
+        browser,
+        snapshot_manager,
+        ActionLogger(
+            "exec_select_whitespace",
+            "select whitespace",
+            tmp_path / "select_whitespace.json",
+        ),
+        SelectLLM(),
+    )
+    workflow = WorkflowInput(
+        test_name="select whitespace",
+        start_url="https://demowebshop.tricentis.com/",
+        steps=["Sort products"],
+    )
+
+    result = await orchestrator.run(workflow)
+
+    assert result.status == "COMPLETE"
+    assert browser.select_count == 1
+    assert result.steps[0].action == "select"
+    assert result.steps[0].execution_status == "success"
+    pre_action_script = next(
+        script for script in browser.scripts if "scrollIntoView" in script
+    )
+    assert "replace(/\\s+/g,' ').trim()" in pre_action_script
+
+
+@pytest.mark.asyncio
+async def test_pre_action_input_button_value_matches_live_accessible_name(tmp_path):
+    class InputButtonBrowser(MockOrchestratorBrowser):
+        def __init__(self):
+            super().__init__()
+            self.revalidation_state = {
+                "count": 1,
+                "visible": True,
+                "enabled": True,
+                "obstructed": False,
+                "unobstructed": True,
+                "tag": "input",
+                "role": "button",
+                "accessible_name": "Add to cart",
+                "context_container": "",
+            }
+
+    browser = InputButtonBrowser()
+    snapshot_manager = SnapshotManager()
+    browser.snapshot_manager = snapshot_manager
+    locator = LocatorMetadata(
+        type="xpath",
+        value="//*[@id='add-to-cart-button-13']",
+        stability_score="HIGH",
+        rule_tier=3,
+    )
+    snapshot_id = snapshot_manager.create_snapshot([{
+        "_locator": locator,
+        "tag": "input",
+        "role": "button",
+        "accessible_name": "Add to cart",
+        "visible_label": "Add to cart",
+        "id_attribute": "add-to-cart-button-13",
+        "context_container": "",
+        "match_count": 1,
+    }])
+    orchestrator = make_test_orchestrator(
+        browser,
+        snapshot_manager,
+        ActionLogger(
+            "exec_input_button_semantics",
+            "input button semantics",
+            tmp_path / "input_button_semantics.json",
+        ),
+        MockLLMClient(),
+    )
+
+    assert await orchestrator._pre_action_revalidate(snapshot_id, 0) == locator
+    script = next(script for script in browser.scripts if "scrollIntoView" in script)
+    assert "inputType)!==-1?'button'" in script
+    assert "name=norm(e.getAttribute('value'))" in script
+
+
+@pytest.mark.asyncio
 async def test_page_settle_wait_polls_and_supports_existing_browser_stubs(tmp_path):
     class DelayedReadyBrowser(MockOrchestratorBrowser):
         def __init__(self):
@@ -635,6 +888,24 @@ def _planned_button(locator, label, item_context):
     }
 
 
+def _planned_link(locator: str, label: str, href: str):
+    return {
+        "_locator": LocatorMetadata(
+            type="xpath",
+            value=locator,
+            stability_score="HIGH",
+            rule_tier=1,
+        ),
+        "tag": "a",
+        "role": "link",
+        "accessible_name": label,
+        "visible_label": label,
+        "context_container": "nav#top-nav",
+        "landmark": "nav",
+        "href": href,
+    }
+
+
 class ShiftingSnapshotBrowser(MockOrchestratorBrowser):
     def __init__(self, snapshots, text_by_locator=None):
         super().__init__()
@@ -691,6 +962,37 @@ class SnapshotPlanLLMClient:
             LLMResponse.model_validate(response_data),
             input_tokens=2,
             output_tokens=1,
+        )
+
+
+class LinkSnapshotBrowser(MockOrchestratorBrowser):
+    def __init__(self, href: str):
+        super().__init__()
+        self.href = href
+        self.revalidation_state.update({
+            "tag": "a",
+            "role": "link",
+            "accessible_name": "Next",
+            "context_container": "nav#top-nav",
+            "href": href,
+        })
+
+    async def extract_dom_snapshot(self):
+        elements = [_planned_link("//*[@id='next-link']", "Next", self.href)]
+        snapshot_id = self.snapshot_manager.create_snapshot(
+            elements,
+            mutation_version=self.mutation_version,
+            current_url=self.current_url,
+        )
+        self.extract_count += 1
+        return (
+            snapshot_id,
+            {"snapshot_id": snapshot_id, "elements": elements},
+            {"prompt": self.snapshot_manager.format_llm_payload(
+                snapshot_id,
+                goal="Continue",
+                current_url=self.current_url,
+            )},
         )
 
 
@@ -887,6 +1189,70 @@ async def test_assert_visible_with_none_operator_and_expected_uses_defaults(tmp_
 
 
 @pytest.mark.asyncio
+async def test_assertion_in_actions_runs_before_following_click_and_is_logged_as_assertion(
+    tmp_path,
+):
+    class OrderedBrowser(MockOrchestratorBrowser):
+        def __init__(self):
+            super().__init__()
+            self.event_order = []
+
+        async def execute_script(self, script, args=None):
+            if "getBoundingClientRect().width > 0" in script:
+                self.event_order.append("assert_visible")
+                return True
+            return await super().execute_script(script, args)
+
+        async def click(self, by, value, timeout_ms=None):
+            self.event_order.append("click")
+            return await super().click(by, value, timeout_ms)
+
+    class AssertionThenClickLLM:
+        async def propose(self, prompt):
+            snapshot_id = prompt.splitlines()[0].split(": ", 1)[1]
+            response = LLMResponse.model_validate({
+                "snapshot_id": snapshot_id,
+                "proposed_status": "PROPOSE_DONE",
+                "actions": [
+                    {"cmd": "assert_visible", "id": 0, "operator": None},
+                    {"cmd": "click", "id": 0},
+                ],
+            })
+            return LLMResult(response, input_tokens=1, output_tokens=1)
+
+    browser = OrderedBrowser()
+    snapshot_manager = SnapshotManager()
+    browser.snapshot_manager = snapshot_manager
+    logger = ActionLogger(
+        "exec_assertion_in_actions",
+        "assertion in actions",
+        tmp_path / "action_log.json",
+    )
+    orchestrator = make_test_orchestrator(
+        browser,
+        snapshot_manager,
+        logger,
+        AssertionThenClickLLM(),
+    )
+    workflow = WorkflowInput(
+        test_name="assertion in actions",
+        start_url="https://staging.example.com/login",
+        steps=["Verify the sign-in button, then sign in"],
+        expected_assertions=["Sign in button is visible"],
+    )
+
+    result = await orchestrator.run(workflow)
+
+    assert result.status == "COMPLETE"
+    assert browser.event_order == ["assert_visible", "click"]
+    assert [step.action for step in result.steps] == ["click"]
+    assert len(result.assertions) == 1
+    assert result.assertions[0].cmd == "assert_visible"
+    assert result.assertions[0].passed is True
+    assert result.assertions[0].operator == "equals"
+
+
+@pytest.mark.asyncio
 async def test_navigation_action_and_destination_assertion_keep_page_ownership(tmp_path):
     browser = MockOrchestratorBrowser()
     snapshot_manager = SnapshotManager()
@@ -929,6 +1295,165 @@ async def test_navigation_action_and_destination_assertion_keep_page_ownership(t
 
 
 @pytest.mark.asyncio
+async def test_external_link_is_blocked_before_click(tmp_path):
+    browser = LinkSnapshotBrowser("https://evil.example.net/out")
+    snapshot_manager = SnapshotManager()
+    browser.snapshot_manager = snapshot_manager
+    orchestrator = make_test_orchestrator(
+        browser,
+        snapshot_manager,
+        ActionLogger(
+            "exec_external_link",
+            "external link",
+            tmp_path / "external_link.json",
+        ),
+        SnapshotPlanLLMClient([{
+            "proposed_status": "PROPOSE_DONE",
+            "actions": [{"cmd": "click", "id": 0}],
+        }]),
+    )
+    workflow = WorkflowInput(
+        test_name="external link",
+        start_url="https://staging.example.com/login",
+        steps=["Open the next page"],
+    )
+
+    with pytest.raises(DomainNotAllowedError, match="blocked"):
+        await orchestrator.run(workflow)
+
+    assert browser.click_count == 0
+    assert browser.closed is True
+
+
+@pytest.mark.asyncio
+async def test_timeout_after_possible_dispatch_is_not_retried(tmp_path):
+    class TimeoutAfterDispatchBrowser(LinkSnapshotBrowser):
+        async def click(self, by, value, timeout_ms=None):
+            self.click_count += 1
+            self.current_url = "https://staging.example.com/orders"
+            raise TimeoutAdapterError("Timed out after click may have dispatched")
+
+    browser = TimeoutAfterDispatchBrowser("/orders")
+    snapshot_manager = SnapshotManager()
+    browser.snapshot_manager = snapshot_manager
+    llm = SnapshotPlanLLMClient([{
+        "proposed_status": "CONTINUE",
+        "actions": [{"cmd": "click", "id": 0}],
+    }])
+    logger = ActionLogger(
+        "exec_dispatch_timeout",
+        "dispatch timeout",
+        tmp_path / "dispatch_timeout.json",
+    )
+    orchestrator = make_test_orchestrator(
+        browser,
+        snapshot_manager,
+        logger,
+        llm,
+    )
+    workflow = WorkflowInput(
+        test_name="dispatch timeout",
+        start_url="https://staging.example.com/login",
+        steps=["Open orders"],
+    )
+
+    result = await orchestrator.run(workflow)
+
+    assert result.status == "NEED_HUMAN"
+    assert browser.click_count == 1
+    assert len(llm.prompts) == 1
+    assert result.steps[0].retry_count == 0
+    assert result.steps[0].error_category == "timeout"
+
+
+@pytest.mark.asyncio
+async def test_prompt_url_is_sanitized_without_changing_action_page_url(tmp_path):
+    sensitive_url = (
+        "https://user-name:user-password@staging.example.com/login"
+        "?token=query-token&password=query-password&tab=orders"
+        "#fragment-secret"
+    )
+
+    class PromptCaptureLLM:
+        def __init__(self):
+            self.prompts = []
+
+        async def propose(self, prompt):
+            self.prompts.append(prompt)
+            snapshot_id = prompt.splitlines()[0].split(": ", 1)[1]
+            response = {
+                "proposed_status": (
+                    "CONTINUE" if len(self.prompts) == 1 else "PROPOSE_DONE"
+                ),
+                "actions": (
+                    [{"cmd": "click", "id": 0}]
+                    if len(self.prompts) == 1
+                    else []
+                ),
+            }
+            response["snapshot_id"] = snapshot_id
+            return LLMResult(LLMResponse.model_validate(response), 1, 1)
+
+    class URLTrackingBrowser(MockOrchestratorBrowser):
+        def __init__(self):
+            super().__init__()
+            self.last_navigated_url = None
+
+        async def navigate(self, url):
+            self.last_navigated_url = url
+            return await super().navigate(url)
+
+    browser = URLTrackingBrowser()
+    snapshot_manager = SnapshotManager()
+    browser.snapshot_manager = snapshot_manager
+    browser.current_url = sensitive_url
+    llm = PromptCaptureLLM()
+    logger = ActionLogger(
+        "exec_prompt_url",
+        "prompt URL",
+        tmp_path / "prompt_url.json",
+    )
+    orchestrator = make_test_orchestrator(
+        browser,
+        snapshot_manager,
+        logger,
+        llm,
+    )
+    workflow = WorkflowInput(
+        test_name="prompt URL",
+        start_url=sensitive_url,
+        steps=["Sign in"],
+    )
+
+    result = await orchestrator.run(workflow)
+
+    first_prompt = llm.prompts[0]
+    assert (
+        "CURRENT_URL: https://staging.example.com/login"
+        "?token=[REDACTED]&password=[REDACTED]&tab=[REDACTED]"
+    ) in first_prompt
+    for secret in (
+        "user-name",
+        "user-password",
+        "query-token",
+        "query-password",
+        "fragment-secret",
+    ):
+        assert secret not in first_prompt
+    assert browser.last_navigated_url == sensitive_url
+    assert "/login" in result.steps[0].page_url
+
+    browser.current_url = sensitive_url
+    url_assertion = await Verifier(browser).verify_assertion({
+        "cmd": "assert_url",
+        "locator": None,
+        "operator": "equals",
+        "expected": sensitive_url,
+    })
+    assert url_assertion.passed is True
+
+
+@pytest.mark.asyncio
 async def test_unhandled_run_error_persists_fail_status_and_propagates(tmp_path):
     class FailingLLM:
         async def propose(self, prompt):
@@ -956,3 +1481,275 @@ async def test_unhandled_run_error_persists_fail_status_and_propagates(tmp_path)
     saved = json.loads(log_path.read_text(encoding="utf-8"))
     assert saved["status"] == "FAIL"
     assert browser.closed is True
+
+
+@pytest.mark.asyncio
+async def test_passed_assertion_ids_ignore_failed_attempts_and_fail_fast(tmp_path):
+    class ReadyBrowser(MockOrchestratorBrowser):
+        async def execute_script(self, script, args=None):
+            if script == "return document.readyState;":
+                return "complete"
+            return await super().execute_script(script, args)
+
+    class SingleResponseLLM:
+        def __init__(self):
+            self.prompts = []
+
+        async def propose(self, prompt):
+            self.prompts.append(prompt)
+            snapshot_id = prompt.splitlines()[0].split(": ", 1)[1]
+            response = LLMResponse.model_validate({
+                "snapshot_id": snapshot_id,
+                "proposed_status": "PROPOSE_DONE",
+                "actions": [],
+                "assertions": [
+                    {
+                        "cmd": "assert_url",
+                        "operator": "equals",
+                        "expected": "https://wrong.example.test/",
+                    },
+                    {
+                        "cmd": "assert_url",
+                        "operator": "equals",
+                        "expected": "https://staging.example.com/login",
+                    },
+                    {
+                        "cmd": "assert_url",
+                        "operator": "equals",
+                        "expected": "https://staging.example.com/login",
+                    },
+                ],
+            })
+            return LLMResult(response, 1, 1)
+
+    browser = ReadyBrowser()
+    snapshot_manager = SnapshotManager()
+    browser.snapshot_manager = snapshot_manager
+    llm = SingleResponseLLM()
+    orchestrator = make_test_orchestrator(
+        browser,
+        snapshot_manager,
+        ActionLogger(
+            "exec_assertion_slots",
+            "assertion slots",
+            tmp_path / "assertion_slots.json",
+        ),
+        llm,
+    )
+    orchestrator.max_turns = 10
+
+    async def verify(assertion):
+        actual = await browser.get_current_url()
+        return SimpleNamespace(
+            passed=assertion["expected"] == actual,
+            actual=actual,
+            reason="Assertion did not match",
+        )
+
+    orchestrator.verifier.verify_assertion = verify
+    workflow = WorkflowInput(
+        test_name="assertion slots",
+        start_url="https://staging.example.com/login",
+        steps=["Verify the login page"],
+        expected_assertions=["Current URL is correct", "Login page is visible"],
+    )
+
+    result = await orchestrator.run(workflow)
+
+    assert orchestrator._assertion_count == 3
+    assert orchestrator._passed_assertion_count == 2
+    assert orchestrator._passed_assertion_ids == {1, 2}
+    assert result.status == "FAIL"
+    assert len(llm.prompts) == 1
+    assert [record.passed for record in result.assertions] == [False, True, True]
+
+
+@pytest.mark.asyncio
+async def test_prior_unresolved_assertion_fails_before_done_turn_actions(tmp_path):
+    class ReadyBrowser(MockOrchestratorBrowser):
+        async def execute_script(self, script, args=None):
+            if script == "return document.readyState;":
+                return "complete"
+            return await super().execute_script(script, args)
+
+    class FailThenDoneLLM:
+        def __init__(self):
+            self.prompts = []
+
+        async def propose(self, prompt):
+            self.prompts.append(prompt)
+            snapshot_id = prompt.splitlines()[0].split(": ", 1)[1]
+            if len(self.prompts) == 1:
+                response = {
+                    "snapshot_id": snapshot_id,
+                    "proposed_status": "CONTINUE",
+                    "actions": [],
+                    "assertions": [{
+                        "cmd": "assert_url",
+                        "operator": "equals",
+                        "expected": "https://wrong.example.test/",
+                    }],
+                }
+            else:
+                response = {
+                    "snapshot_id": snapshot_id,
+                    "proposed_status": "PROPOSE_DONE",
+                    "actions": [{"cmd": "click", "id": 0}],
+                    "assertions": [],
+                }
+            return LLMResult(LLMResponse.model_validate(response), 1, 1)
+
+    browser = ReadyBrowser()
+    snapshot_manager = SnapshotManager()
+    browser.snapshot_manager = snapshot_manager
+    llm = FailThenDoneLLM()
+    orchestrator = make_test_orchestrator(
+        browser,
+        snapshot_manager,
+        ActionLogger(
+            "exec_prior_unresolved",
+            "prior unresolved",
+            tmp_path / "prior_unresolved.json",
+        ),
+        llm,
+    )
+    orchestrator.max_turns = 10
+
+    async def fail_assertion(assertion):
+        return SimpleNamespace(
+            passed=False,
+            actual="https://staging.example.com/login",
+            reason="Assertion did not match",
+        )
+
+    orchestrator.verifier.verify_assertion = fail_assertion
+    workflow = WorkflowInput(
+        test_name="prior unresolved",
+        start_url="https://staging.example.com/login",
+        steps=["Open the orders page"],
+        expected_assertions=["Current URL is correct"],
+    )
+
+    result = await orchestrator.run(workflow)
+
+    assert result.status == "FAIL"
+    assert len(llm.prompts) == 2
+    assert browser.click_count == 0
+    assert len(result.assertions) == 1
+    assert result.assertions[0].passed is False
+
+
+@pytest.mark.asyncio
+async def test_stagnant_propose_done_turns_stop_early_with_progress_history(tmp_path):
+    class ReadyBrowser(MockOrchestratorBrowser):
+        async def execute_script(self, script, args=None):
+            if script == "return document.readyState;":
+                return "complete"
+            return await super().execute_script(script, args)
+
+    class RepeatedDoneLLM:
+        def __init__(self):
+            self.prompts = []
+
+        async def propose(self, prompt):
+            self.prompts.append(prompt)
+            snapshot_id = prompt.splitlines()[0].split(": ", 1)[1]
+            return LLMResult(
+                LLMResponse.model_validate({
+                    "snapshot_id": snapshot_id,
+                    "proposed_status": "PROPOSE_DONE",
+                    "actions": [],
+                    "assertions": [],
+                }),
+                1,
+                1,
+            )
+
+    browser = ReadyBrowser()
+    snapshot_manager = SnapshotManager()
+    browser.snapshot_manager = snapshot_manager
+    llm = RepeatedDoneLLM()
+    orchestrator = make_test_orchestrator(
+        browser,
+        snapshot_manager,
+        ActionLogger(
+            "exec_stagnation",
+            "stagnation",
+            tmp_path / "stagnation.json",
+        ),
+        llm,
+    )
+    orchestrator.max_turns = 10
+    workflow = WorkflowInput(
+        test_name="stagnation",
+        start_url="https://staging.example.com/login",
+        steps=["Complete login"],
+    )
+
+    result = await orchestrator.run(workflow)
+
+    assert result.status == "NEED_HUMAN"
+    assert len(llm.prompts) == 2
+    assert "completed_steps=[]" in llm.prompts[1]
+    assert "passed_assertions=0" in llm.prompts[1]
+    assert "actions=[]" in llm.prompts[1]
+    assert "assertions=[]" in llm.prompts[1]
+    assert "gate=Required steps incomplete: [1]" in llm.prompts[1]
+
+
+@pytest.mark.asyncio
+async def test_turn_history_preserves_completed_action_progress(tmp_path):
+    class ReadyBrowser(MockOrchestratorBrowser):
+        async def execute_script(self, script, args=None):
+            if script == "return document.readyState;":
+                return "complete"
+            return await super().execute_script(script, args)
+
+    class ActionThenDoneLLM:
+        def __init__(self):
+            self.prompts = []
+
+        async def propose(self, prompt):
+            self.prompts.append(prompt)
+            snapshot_id = prompt.splitlines()[0].split(": ", 1)[1]
+            response = {
+                "snapshot_id": snapshot_id,
+                "proposed_status": (
+                    "CONTINUE" if len(self.prompts) == 1 else "PROPOSE_DONE"
+                ),
+                "actions": (
+                    [{"cmd": "click", "id": 0}]
+                    if len(self.prompts) == 1
+                    else []
+                ),
+                "assertions": [],
+            }
+            return LLMResult(LLMResponse.model_validate(response), 1, 1)
+
+    browser = ReadyBrowser()
+    snapshot_manager = SnapshotManager()
+    browser.snapshot_manager = snapshot_manager
+    llm = ActionThenDoneLLM()
+    orchestrator = make_test_orchestrator(
+        browser,
+        snapshot_manager,
+        ActionLogger(
+            "exec_history_progress",
+            "history progress",
+            tmp_path / "history_progress.json",
+        ),
+        llm,
+    )
+    workflow = WorkflowInput(
+        test_name="history progress",
+        start_url="https://staging.example.com/login",
+        steps=["Open the orders page"],
+    )
+
+    result = await orchestrator.run(workflow)
+
+    assert result.status == "COMPLETE"
+    assert len(llm.prompts) == 2
+    assert "completed_steps=[1]" in llm.prompts[1]
+    assert "actions=[1:click:success/passed]" in llm.prompts[1]
+    assert "gate=Workflow is not ready for completion" in llm.prompts[1]

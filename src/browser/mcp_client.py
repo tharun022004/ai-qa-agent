@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from typing import Any, AsyncContextManager, Protocol
 
@@ -255,6 +256,12 @@ class SeleniumMCPClient:
         self.resource_uris: list[str] = []
         self.locator_engine = locator_engine or LocatorEngine()
         self.snapshot_manager = snapshot_manager or SnapshotManager()
+
+    @staticmethod
+    def _normalize_dom_text(value: Any) -> Any:
+        if not isinstance(value, str):
+            return value
+        return re.sub(r"\s+", " ", value).strip()
 
     async def __aenter__(self) -> "SeleniumMCPClient":
         await self.connect()
@@ -544,13 +551,26 @@ class SeleniumMCPClient:
     ) -> tuple[str, dict[str, Any], dict[str, Any]]:
         distiller_path = Path(__file__).with_name("dom_distiller.js")
         snippet = distiller_path.read_text(encoding="utf-8")
-        payload = await self.execute_script(f"return {snippet}")
+        allowed_domains = json.dumps(sorted(load_settings().allowed_domain_set))
+        script = (
+            "return (function(){"
+            f"window.__AI_QA_ALLOWED_DOMAINS__={allowed_domains};"
+            f"return {snippet};"
+            "})();"
+        )
+        payload = await self.execute_script(script)
         if not isinstance(payload, dict):
             raise AdapterError("DOM distiller did not return a JSON object")
 
         elements = payload.get("elements")
         if not isinstance(elements, list):
             raise AdapterError("DOM distiller result has no elements array")
+        for element in elements:
+            if not isinstance(element, dict):
+                continue
+            for field in ("accessible_name", "visible_label", "normalized_text"):
+                if field in element:
+                    element[field] = self._normalize_dom_text(element[field])
 
         snapshot_id = self.snapshot_manager.create_snapshot(
             elements,

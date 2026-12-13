@@ -10,6 +10,7 @@ ALLOWED_DOMAINS = [
     "staging.example.com",
     "www.saucedemo.com",
     "practicetestautomation.com",
+    "demowebshop.tricentis.com",
 ]
 
 MCP_SERVER_COMMAND = [

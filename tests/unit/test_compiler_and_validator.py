@@ -12,6 +12,7 @@ from src.models.action_log import (
     VerifiedActionStep,
     WorkflowExecutionLog,
 )
+from src.models.ir import IRAssertion, IRLocator, IRStep, TestWorkflowIR
 
 
 def verified_log(status="COMPLETE", locator_value="//*[@id='pending']"):
@@ -237,3 +238,85 @@ def test_generated_conftest_uses_desktop_chrome_viewport(tmp_path):
 
     assert 'options.add_argument("--window-size=1440,900")' in conftest
     assert "browser.set_window_size(1440, 900)" in conftest
+
+
+def test_intermediate_page_assertion_is_emitted_before_navigation_step(tmp_path):
+    ir = TestWorkflowIR(
+        test_name="multi page assertions",
+        start_url="https://staging.example.com/",
+        pages=["HomePage", "InventoryPage"],
+        locators=[
+            IRLocator(
+                locator_ref="home_heading",
+                page="HomePage",
+                type="id",
+                value="home-heading",
+            ),
+            IRLocator(
+                locator_ref="login_button",
+                page="HomePage",
+                type="id",
+                value="login-button",
+            ),
+            IRLocator(
+                locator_ref="inventory_next",
+                page="InventoryPage",
+                type="id",
+                value="next-button",
+            ),
+            IRLocator(
+                locator_ref="inventory_heading",
+                page="InventoryPage",
+                type="id",
+                value="inventory-heading",
+            ),
+        ],
+        steps=[
+            IRStep(
+                step_id=1,
+                page="HomePage",
+                action="click",
+                locator_ref="login_button",
+            ),
+            IRStep(
+                step_id=2,
+                page="InventoryPage",
+                action="click",
+                locator_ref="inventory_next",
+            ),
+        ],
+        assertions=[
+            IRAssertion(
+                step_id=1,
+                page="HomePage",
+                cmd="assert_visible",
+                locator_ref="home_heading",
+                operator="equals",
+                expected=True,
+            ),
+            IRAssertion(
+                step_id=2,
+                page="InventoryPage",
+                cmd="assert_text",
+                locator_ref="inventory_heading",
+                operator="contains",
+                expected="Inventory",
+            ),
+        ],
+    )
+    output = tmp_path / "intermediate_assertion"
+    Compiler().render(ir, output)
+    generated_test = next((output / "tests").glob("test_*.py")).read_text(
+        encoding="utf-8"
+    )
+    Validator().validate(ir, output)
+
+    home_assertion = generated_test.index("assertion_target = pages['HomePage']")
+    home_navigation = generated_test.index("target.click('login_button')")
+    inventory_navigation = generated_test.index("target.click('inventory_next')")
+    final_assertion = generated_test.index(
+        "assertion_target = pages['InventoryPage']"
+    )
+
+    assert home_assertion < home_navigation
+    assert inventory_navigation < final_assertion

@@ -111,13 +111,39 @@ class Compiler:
         )
         written.append(conftest)
 
+        steps = [step.model_dump() for step in workflow.steps]
+        assertions = [assertion.model_dump() for assertion in workflow.assertions]
+        last_step_index_by_page = {
+            step["page"]: index for index, step in enumerate(steps)
+        }
+        assertions_before_step: dict[int, list[dict[str, Any]]] = {}
+        end_assertions: list[dict[str, Any]] = []
+        for assertion in assertions:
+            page_last_step = last_step_index_by_page.get(assertion["page"])
+            if (
+                page_last_step is not None
+                and page_last_step < len(steps) - 1
+            ):
+                assertions_before_step.setdefault(
+                    page_last_step,
+                    [],
+                ).append(assertion)
+            else:
+                end_assertions.append(assertion)
+
         test_context = {
             "test_name": _snake_case(workflow.test_name),
             "start_url": workflow.start_url,
             "pages": pages,
             "components": components,
-            "steps": [step.model_dump() for step in workflow.steps],
-            "assertions": [assertion.model_dump() for assertion in workflow.assertions],
+            "scheduled_steps": [
+                {
+                    "step": step,
+                    "before_assertions": assertions_before_step.get(index, []),
+                }
+                for index, step in enumerate(steps)
+            ],
+            "assertions": end_assertions,
         }
         test_path = tests_dir / f"test_{test_context['test_name']}.py"
         test_path.write_text(

@@ -2,6 +2,7 @@ import os
 import re
 from collections.abc import Iterable
 from typing import Any, Literal, Mapping
+from urllib.parse import urljoin, urlsplit
 
 from config.settings import TrustedSettings, load_settings
 from src.models.llm_contract import LLMResponse
@@ -77,6 +78,50 @@ class PolicyEngine:
     def validate_start_url(self, start_url: str) -> str:
         return self.validate_domain(start_url)
 
+    def validate_link_destination(self, current_url: str, href: str | None) -> str:
+        self.validate_domain(current_url)
+        if href is None:
+            raise DomainNotAllowedError("Link destination is missing")
+
+        raw_href = href.strip()
+        if not raw_href or raw_href.startswith("#"):
+            return urljoin(current_url, raw_href)
+
+        try:
+            destination = urljoin(current_url, raw_href)
+            parsed = urlsplit(destination)
+            host = (parsed.hostname or "").lower()
+            port = parsed.port
+            current = urlsplit(current_url)
+            current_port = current.port
+        except ValueError as exc:
+            raise DomainNotAllowedError("Link destination is invalid") from exc
+
+        if (
+            parsed.scheme.lower() not in {"http", "https"}
+            or not host
+            or parsed.username is not None
+            or parsed.password is not None
+        ):
+            raise DomainNotAllowedError(
+                "Link destination must be an HTTP(S) URL without credentials"
+            )
+
+        if port is None:
+            port = 443 if parsed.scheme.lower() == "https" else 80
+        if current_port is None:
+            current_port = 443 if current.scheme.lower() == "https" else 80
+        same_origin = (
+            parsed.scheme.lower() == current.scheme.lower()
+            and host == (current.hostname or "").lower()
+            and port == current_port
+        )
+        if not same_origin and host not in self.settings.allowed_domain_set:
+            raise DomainNotAllowedError(
+                f"Link destination blocked outside trusted allowed_domains: {host}"
+            )
+        return destination
+
     def resolve_secret(self, value_ref: str) -> str:
         if not re.fullmatch(r"[A-Z][A-Z0-9_]*", value_ref):
             raise SecretResolutionError("value_ref must be an uppercase environment variable name")
@@ -107,23 +152,42 @@ class PolicyEngine:
         ]).lower()
 
         destructive = ("delete", "remove", "pay", "purchase", "cancel order", "destroy")
-        state_changing = ("submit", "checkout", "create", "save", "update", "confirm", "send")
+        state_changing = (
+            "submit", "checkout", "create", "save", "update", "confirm",
+            "send", "logout", "log out", "login", "log in",
+        )
         reversible = ("toggle", "filter", "sort", "open", "dropdown", "select", "tab")
-        read_only = ("search", "view", "navigate", "pagination", "next", "previous")
+        read_only = ("search", "view")
 
         if any(keyword in text for keyword in destructive):
             return "destructive"
         if any(keyword in text for keyword in state_changing):
             return "state_changing"
+        if cmd in {
+            "assert_visible", "assert_text", "assert_url", "assert_attribute",
+            "assert_count", "assert_value",
+        }:
+            return "read_only"
         if cmd in {"fill", "select"} or any(keyword in text for keyword in reversible):
             return "reversible_ui"
         if any(keyword in text for keyword in read_only):
             return "read_only"
-        if cmd in {"assert_visible", "assert_text", "assert_url", "assert_attribute", "assert_count", "assert_value"}:
-            return "read_only"
         if cmd == "click":
-            return "reversible_ui"
-        return "reversible_ui"
+            if (
+                str(metadata.get("tag", "")).lower() == "a"
+                and metadata.get("href") is not None
+                and metadata.get("current_url")
+            ):
+                try:
+                    self.validate_link_destination(
+                        str(metadata["current_url"]),
+                        str(metadata["href"]),
+                    )
+                except DomainNotAllowedError:
+                    return "state_changing"
+                return "read_only"
+            return "state_changing"
+        return "state_changing"
 
     def wrap_untrusted_dom(self, payload: str) -> str:
         if "<html" in payload.lower() or "getpagesource" in payload.lower():

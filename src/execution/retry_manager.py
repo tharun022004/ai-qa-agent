@@ -11,7 +11,11 @@ from src.browser.mcp_client import (
 )
 
 
-DispatchState = Literal["never_dispatched", "confirmed_failed", "unknown_outcome"]
+DispatchState = Literal[
+    "never_dispatched",
+    "dispatched_outcome_confirmed",
+    "dispatched_outcome_unknown",
+]
 RiskClass = Literal["read_only", "reversible_ui", "state_changing", "destructive"]
 
 
@@ -80,7 +84,7 @@ class RetryManager:
         category = category or (
             self.classify_error(error) if error is not None else ErrorCategory.UNKNOWN
         )
-        if dispatch_state == "unknown_outcome":
+        if dispatch_state == "dispatched_outcome_unknown":
             return RetryDecision(False, "NEED_HUMAN", "Unknown browser outcome")
         if risk in {"state_changing", "destructive"}:
             return RetryDecision(

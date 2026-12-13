@@ -93,6 +93,56 @@ def test_pre_action_revalidation_passes_for_valid_element(locator_engine):
     ) is True
 
 
+def test_pre_action_semantics_normalize_multiline_select_accessible_name(locator_engine):
+    expected = element(
+        tag="select",
+        role="combobox",
+        accessible_name="Position Name: A to Z",
+        visible_label="Position Name: A to Z",
+        context_container="form#sorting",
+    )
+    live_state = {
+        "count": 1,
+        "visible": True,
+        "enabled": True,
+        "obstructed": False,
+        "unobstructed": True,
+        "tag": "select",
+        "role": "combobox",
+        "accessible_name": "Position\nName: A to Z",
+        "context_container": "form#sorting",
+    }
+
+    assert locator_engine.revalidate(
+        locator_engine.build_locator(expected)[0],
+        live_state,
+        expected_semantics=expected,
+    ) is True
+
+
+def test_input_button_value_is_used_by_tier_six_locator(locator_engine):
+    input_button = element(
+        "//*[@value='Add to cart']",
+        tag="input",
+        role="button",
+        accessible_name="Add to cart",
+        visible_label="Add to cart",
+        type="button",
+        id=None,
+        name=None,
+        **{"data-testid": None, "data-cy": None},
+    )
+
+    locator, tier = locator_engine.build_locator(input_button)
+
+    assert tier == 4
+    assert locator.value == (
+        "//input[@type='button' and "
+        "(@aria-label='Add to cart' or @value='Add to cart' "
+        "or @title='Add to cart')]"
+    )
+
+
 @pytest.mark.parametrize(
     "live_state,exception",
     [
@@ -289,6 +339,31 @@ def test_formatted_llm_payload_masks_xpaths_and_html():
     assert "getpagesource" not in payload.lower()
 
 
+def test_link_href_is_kept_local_and_not_in_llm_payload():
+    manager = SnapshotManager()
+    snapshot_id = manager.create_snapshot([
+        element(
+            tag="a",
+            role="link",
+            accessible_name="Orders",
+            visible_label="Orders",
+            href="/orders?token=local-secret",
+        )
+    ])
+
+    payload = manager.format_llm_payload(
+        snapshot_id,
+        goal="Open orders",
+        current_url="https://staging.example.com/",
+    )
+
+    assert manager.get_element_metadata(snapshot_id, 0)["href"] == (
+        "/orders?token=local-secret"
+    )
+    assert "local-secret" not in payload
+    assert "/orders?token=" not in payload
+
+
 def test_formatted_llm_payload_disambiguates_repeated_controls():
     manager = SnapshotManager()
     snapshot_id = manager.create_snapshot(
@@ -387,6 +462,46 @@ def test_formatted_llm_payload_is_bounded_and_preserves_landmark_context():
         assert landmark in payload
 
 
+def test_payload_prioritizes_navigation_links_over_footer_tag_cloud_at_row_limit():
+    manager = SnapshotManager()
+    elements = [
+        element(
+            f"//*[@id='footer-books-{index}']",
+            tag="a",
+            role="link",
+            accessible_name="Books",
+            visible_label="Books",
+            landmark="footer",
+            match_count=1,
+        )
+        for index in range(125)
+    ]
+    elements.append(element(
+        "//*[@id='top-books']",
+        tag="a",
+        role="link",
+        accessible_name="Books",
+        visible_label="Books",
+        landmark="nav",
+        match_count=1,
+    ))
+
+    snapshot_id = manager.create_snapshot(elements)
+    payload = manager.format_llm_payload(
+        snapshot_id=snapshot_id,
+        goal="Open Books",
+        current_url="https://staging.example.com",
+    )
+    rows = [
+        line for line in payload.splitlines()
+        if line.partition("|")[0].isdigit() and "|" in line
+    ]
+
+    assert len(rows) == 120
+    assert "125|a|Books [nav]" in rows
+    assert manager.get_element_metadata(snapshot_id, 125)["match_count"] == 1
+
+
 def test_formatted_llm_payload_distinguishes_aria_label_from_visible_text():
     manager = SnapshotManager()
     snapshot_id = manager.create_snapshot([
@@ -445,6 +560,9 @@ def test_dom_distiller_file_exists_and_is_readable():
     assert "data-testid" in content
     assert "function getLandmark" in content
     assert "landmark: getLandmark(element)" in content
+    assert "function installNavigationProtection" in content
+    assert "event.stopImmediatePropagation()" in content
+    assert "href: element.tagName.toLowerCase() === \"a\"" in content
 
 
 def test_dom_distiller_javascript_syntax():

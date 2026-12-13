@@ -1,0 +1,122 @@
+{
+  "test_name": "demowebshop_books_sort_and_cart",
+  "start_url": "https://demowebshop.tricentis.com/",
+  "preconditions": [],
+  "teardown": [
+    "quit_webdriver"
+  ],
+  "pages": [
+    "HomePage",
+    "BooksPage",
+    "ComputingAndInternetPage",
+    "CartPage"
+  ],
+  "components": [],
+  "locators": [
+    {
+      "locator_ref": "element_1",
+      "page": "HomePage",
+      "component": null,
+      "type": "xpath",
+      "value": "//ul[contains(concat(' ',normalize-space(@class),' '),' top-menu ')]//a[normalize-space(.)='Books' or @aria-label='Books']"
+    },
+    {
+      "locator_ref": "element_2",
+      "page": "BooksPage",
+      "component": null,
+      "type": "xpath",
+      "value": "//*[@id='products-orderby']"
+    },
+    {
+      "locator_ref": "element_3",
+      "page": "BooksPage",
+      "component": null,
+      "type": "xpath",
+      "value": "//a[normalize-space(.)='Computing and Internet' or @aria-label='Computing and Internet']"
+    },
+    {
+      "locator_ref": "element_4",
+      "page": "ComputingAndInternetPage",
+      "component": null,
+      "type": "xpath",
+      "value": "//*[@id='add-to-cart-button-13']"
+    },
+    {
+      "locator_ref": "element_5",
+      "page": "ComputingAndInternetPage",
+      "component": null,
+      "type": "xpath",
+      "value": "//a[normalize-space(.)='Shopping cart (1)' or @aria-label='Shopping cart (1)']"
+    }
+  ],
+  "steps": [
+    {
+      "step_id": 1,
+      "page": "HomePage",
+      "component": null,
+      "action": "click",
+      "locator_ref": "element_1",
+      "value_ref": null,
+      "value": null
+    },
+    {
+      "step_id": 2,
+      "page": "BooksPage",
+      "component": null,
+      "action": "select",
+      "locator_ref": "element_2",
+      "value_ref": null,
+      "value": "Price: Low to High"
+    },
+    {
+      "step_id": 3,
+      "page": "BooksPage",
+      "component": null,
+      "action": "click",
+      "locator_ref": "element_3",
+      "value_ref": null,
+      "value": null
+    },
+    {
+      "step_id": 4,
+      "page": "ComputingAndInternetPage",
+      "component": null,
+      "action": "click",
+      "locator_ref": "element_4",
+      "value_ref": null,
+      "value": null
+    },
+    {
+      "step_id": 5,
+      "page": "ComputingAndInternetPage",
+      "component": null,
+      "action": "click",
+      "locator_ref": "element_5",
+      "value_ref": null,
+      "value": null
+    }
+  ],
+  "assertions": [
+    {
+      "step_id": 5,
+      "page": "CartPage",
+      "component": null,
+      "cmd": "assert_url",
+      "locator_ref": null,
+      "attribute": null,
+      "operator": "equals",
+      "expected": "https://demowebshop.tricentis.com/cart"
+    },
+    {
+      "step_id": 5,
+      "page": "CartPage",
+      "component": null,
+      "cmd": "assert_url",
+      "locator_ref": null,
+      "attribute": null,
+      "operator": "contains",
+      "expected": "/cart"
+    }
+  ],
+  "environment_secret_refs": []
+}

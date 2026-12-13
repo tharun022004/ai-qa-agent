@@ -1,0 +1,16 @@
+{
+  "test_name": "demowebshop_books_sort_and_cart",
+  "start_url": "https://demowebshop.tricentis.com/",
+  "steps": [
+    "Click the Books link in the top navigation menu",
+    "Select Price: Low to High from the Sort by dropdown",
+    "Click the Computing and Internet product link to open its product page",
+    "Click the Add to cart button on the product page",
+    "Click the Shopping cart link to open the shopping cart page"
+  ],
+  "value_refs": [],
+  "expected_assertions": [
+    "URL contains /cart",
+    "Computing and Internet is visible in the shopping cart"
+  ]
+}

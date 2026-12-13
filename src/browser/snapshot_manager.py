@@ -4,11 +4,20 @@ import re
 from collections import Counter
 from collections.abc import Iterable, Mapping
 from typing import Any
+from urllib.parse import quote, urlsplit, urlunsplit
 
 from src.models.action_log import LocatorMetadata
 
 MAX_LLM_ELEMENT_ROWS = 120
-LANDMARKS = {"header", "nav", "main", "footer"}
+LANDMARKS = {"header", "nav", "main", "sidebar", "footer"}
+LANDMARK_PRIORITY = {
+    "header": 0,
+    "nav": 0,
+    "main": 0,
+    "sidebar": 0,
+    "": 0,
+    "footer": 1,
+}
 
 
 class SnapshotError(RuntimeError):
@@ -61,18 +70,32 @@ class SnapshotManager:
             mapping[element_id] = {
                 "locator": locator,
                 "tag": str(element.get("tag", "")).lower(),
-                "label": str(
+                "label": re.sub(r"\s+", " ", str(
                     element.get("visible_label")
                     or element.get("accessible_name")
                     or element.get("label")
                     or ""
-                ).strip(),
+                )).strip(),
                 "role": str(element.get("role", "")).lower(),
-                "accessible_name": str(element.get("accessible_name", "")).strip(),
+                "accessible_name": re.sub(
+                    r"\s+",
+                    " ",
+                    str(element.get("accessible_name", "")),
+                ).strip(),
                 "context_container": str(element.get("context_container", "")).strip(),
-                "item_context": str(element.get("item_context", "")).strip(),
-                "normalized_text": str(element.get("normalized_text") or "").strip(),
+                "item_context": re.sub(
+                    r"\s+",
+                    " ",
+                    str(element.get("item_context", "")),
+                ).strip(),
+                "normalized_text": re.sub(
+                    r"\s+",
+                    " ",
+                    str(element.get("normalized_text") or ""),
+                ).strip(),
                 "landmark": str(element.get("landmark", "")).strip().lower(),
+                "match_count": int(element.get("match_count", 0) or 0),
+                "href": element.get("href"),
             }
 
         self._snapshots[snapshot_id] = {
@@ -199,6 +222,35 @@ class SnapshotManager:
             snapshot["mutation_version"] = mutation_version
         return snapshot["valid"]
 
+    @staticmethod
+    def _sanitize_prompt_url(url: str) -> str:
+        try:
+            parsed = urlsplit(url)
+            hostname = parsed.hostname
+            port = parsed.port
+            if not parsed.scheme or not hostname:
+                return "[REDACTED_URL]"
+            if ":" in hostname:
+                hostname = f"[{hostname}]"
+            netloc = hostname.lower()
+            if port is not None:
+                netloc = f"{netloc}:{port}"
+            query_parts = []
+            for parameter in parsed.query.split("&"):
+                if not parameter:
+                    continue
+                key = parameter.partition("=")[0]
+                query_parts.append(f"{quote(key, safe='')}=[REDACTED]")
+            return urlunsplit((
+                parsed.scheme,
+                netloc,
+                parsed.path,
+                "&".join(query_parts),
+                "",
+            ))
+        except ValueError:
+            return "[REDACTED_URL]"
+
     def format_llm_payload(
         self,
         snapshot_id: str,
@@ -207,9 +259,10 @@ class SnapshotManager:
         history_summary: str = "",
     ) -> str:
         snapshot = self.get_snapshot(snapshot_id)
+        safe_current_url = self._sanitize_prompt_url(current_url)
         lines = [
             f"SNAPSHOT_ID: {snapshot_id}",
-            f"CURRENT_URL: {current_url}",
+            f"CURRENT_URL: {safe_current_url}",
             f"GOAL: {goal}",
             "HISTORY_SUMMARY:",
         ]
@@ -300,7 +353,7 @@ class SnapshotManager:
             })
 
         selected_ids: set[int] = set()
-        for landmark in ("header", "nav", "main", "footer"):
+        for landmark in ("header", "nav", "main", "sidebar", "footer"):
             landmark_entries = [
                 entry for entry in entries if entry["landmark"] == landmark
             ]
@@ -313,7 +366,11 @@ class SnapshotManager:
 
         ranked_entries = sorted(
             entries,
-            key=lambda entry: (-entry["relevance"], entry["element_id"]),
+            key=lambda entry: (
+                -entry["relevance"],
+                LANDMARK_PRIORITY.get(entry["landmark"], 0),
+                entry["element_id"],
+            ),
         )
         for entry in ranked_entries:
             if len(selected_ids) >= MAX_LLM_ELEMENT_ROWS:

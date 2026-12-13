@@ -1,0 +1,142 @@
+{
+  "test_name": "pta_multipage_link_navigation",
+  "start_url": "https://practicetestautomation.com/",
+  "preconditions": [],
+  "teardown": [
+    "quit_webdriver"
+  ],
+  "pages": [
+    "HomePage",
+    "PracticePage",
+    "PracticeTestLoginPage",
+    "LoggedInSuccessfullyPage",
+    "CoursesPage"
+  ],
+  "components": [],
+  "locators": [
+    {
+      "locator_ref": "element_1",
+      "page": "HomePage",
+      "component": null,
+      "type": "xpath",
+      "value": "//a[normalize-space(.)='Practice' or @aria-label='Practice']"
+    },
+    {
+      "locator_ref": "element_2",
+      "page": "PracticePage",
+      "component": null,
+      "type": "xpath",
+      "value": "//a[normalize-space(.)='Test Login Page' or @aria-label='Test Login Page']"
+    },
+    {
+      "locator_ref": "element_3",
+      "page": "PracticeTestLoginPage",
+      "component": null,
+      "type": "xpath",
+      "value": "//*[@id='username']"
+    },
+    {
+      "locator_ref": "element_4",
+      "page": "PracticeTestLoginPage",
+      "component": null,
+      "type": "xpath",
+      "value": "//*[@id='password']"
+    },
+    {
+      "locator_ref": "element_5",
+      "page": "PracticeTestLoginPage",
+      "component": null,
+      "type": "xpath",
+      "value": "//*[@id='submit']"
+    },
+    {
+      "locator_ref": "element_6",
+      "page": "LoggedInSuccessfullyPage",
+      "component": null,
+      "type": "xpath",
+      "value": "//a[normalize-space(.)='Courses' or @aria-label='Courses']"
+    }
+  ],
+  "steps": [
+    {
+      "step_id": 1,
+      "page": "HomePage",
+      "component": null,
+      "action": "click",
+      "locator_ref": "element_1",
+      "value_ref": null,
+      "value": null
+    },
+    {
+      "step_id": 2,
+      "page": "PracticePage",
+      "component": null,
+      "action": "click",
+      "locator_ref": "element_2",
+      "value_ref": null,
+      "value": null
+    },
+    {
+      "step_id": 3,
+      "page": "PracticeTestLoginPage",
+      "component": null,
+      "action": "fill",
+      "locator_ref": "element_3",
+      "value_ref": "PTA_USERNAME",
+      "value": null
+    },
+    {
+      "step_id": 3,
+      "page": "PracticeTestLoginPage",
+      "component": null,
+      "action": "fill",
+      "locator_ref": "element_4",
+      "value_ref": "PTA_PASSWORD",
+      "value": null
+    },
+    {
+      "step_id": 3,
+      "page": "PracticeTestLoginPage",
+      "component": null,
+      "action": "click",
+      "locator_ref": "element_5",
+      "value_ref": null,
+      "value": null
+    },
+    {
+      "step_id": 4,
+      "page": "LoggedInSuccessfullyPage",
+      "component": null,
+      "action": "click",
+      "locator_ref": "element_6",
+      "value_ref": null,
+      "value": null
+    }
+  ],
+  "assertions": [
+    {
+      "step_id": 5,
+      "page": "CoursesPage",
+      "component": null,
+      "cmd": "assert_url",
+      "locator_ref": null,
+      "attribute": null,
+      "operator": "contains",
+      "expected": "/courses/"
+    },
+    {
+      "step_id": 5,
+      "page": "CoursesPage",
+      "component": null,
+      "cmd": "assert_url",
+      "locator_ref": null,
+      "attribute": null,
+      "operator": "contains",
+      "expected": "/courses/"
+    }
+  ],
+  "environment_secret_refs": [
+    "PTA_PASSWORD",
+    "PTA_USERNAME"
+  ]
+}

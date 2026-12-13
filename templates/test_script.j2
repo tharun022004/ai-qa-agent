@@ -22,7 +22,37 @@ def test_{{ test_name }}(driver):
 {% endfor %}
     }
     driver.get({{ start_url|pyrepr }})
-{% for step in steps %}
+{% for scheduled_step in scheduled_steps %}
+{% for assertion in scheduled_step.before_assertions %}
+{% if assertion.component %}
+    assertion_target = components[{{ assertion.component|pyrepr }}]
+{% else %}
+    assertion_target = pages[{{ assertion.page|pyrepr }}]
+{% endif %}
+{% if assertion.operator == "not_visible" %}
+    assert assertion_target.is_not_visible({{ assertion.locator_ref|pyrepr }})
+{% else %}
+    actual = assertion_target.assertion_value(
+        {{ (assertion.locator_ref or "")|pyrepr }},
+        {{ assertion.cmd|pyrepr }},
+        {{ assertion.attribute|pyrepr }},
+    )
+{% if assertion.cmd == "assert_visible" and assertion.operator == "equals" %}
+    assert bool(actual) == bool({{ assertion.expected|pyrepr }})
+{% elif assertion.operator == "equals" %}
+    assert str(actual) == {{ assertion.expected|pyrepr }}
+{% elif assertion.operator == "contains" %}
+    assert {{ assertion.expected|pyrepr }} in str(actual)
+{% elif assertion.operator == "gte" %}
+    assert float(actual) >= float({{ assertion.expected|pyrepr }})
+{% elif assertion.operator == "lte" %}
+    assert float(actual) <= float({{ assertion.expected|pyrepr }})
+{% elif assertion.operator == "regex" %}
+    assert re.search({{ assertion.expected|pyrepr }}, str(actual)) is not None
+{% endif %}
+{% endif %}
+{% endfor %}
+{% set step = scheduled_step.step %}
 {% if step.component %}
     target = components[{{ step.component|pyrepr }}]
 {% else %}

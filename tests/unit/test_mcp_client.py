@@ -185,3 +185,63 @@ async def test_execute_script_result_is_parsed_as_json():
     parsed = await client.execute_script("return {snapshot_id: 'page_001', elements: []};")
 
     assert parsed["snapshot_id"] == "page_001"
+
+
+@pytest.mark.asyncio
+async def test_dom_distiller_receives_trusted_navigation_allowlist(monkeypatch):
+    client = SeleniumMCPClient()
+    scripts = []
+
+    async def execute_script(script, args=None):
+        scripts.append(script)
+        if script.strip() == "return window.location.href;":
+            return "https://staging.example.com/"
+        return {"mutation_version": 0, "elements": []}
+
+    monkeypatch.setattr(client, "execute_script", execute_script)
+
+    await client.extract_dom_snapshot()
+
+    assert len(scripts) == 3
+    distiller_script = scripts[0]
+    assert "window.__AI_QA_ALLOWED_DOMAINS__=" in distiller_script
+    assert '"staging.example.com"' in distiller_script
+    assert "installNavigationProtection" in distiller_script
+
+
+@pytest.mark.asyncio
+async def test_dom_snapshot_normalizes_accessible_and_visible_text(monkeypatch):
+    client = SeleniumMCPClient()
+
+    async def execute_script(script, args=None):
+        if script.strip() == "return window.location.href;":
+            return "https://demowebshop.tricentis.com/"
+        return {
+            "mutation_version": 0,
+            "elements": [{
+                "tag": "select",
+                "role": "combobox",
+                "accessible_name": "Position\nName: A to Z",
+                "visible_label": "Position\nName: A to Z",
+                "normalized_text": "Position\nName: A to Z",
+                "locator": "//select[@name='products-orderby']",
+                "rule_tier": 5,
+                "stability_score": "MEDIUM",
+                "match_count": 1,
+            }],
+        }
+
+    monkeypatch.setattr(client, "execute_script", execute_script)
+
+    snapshot_id, payload, _ = await client.extract_dom_snapshot()
+
+    assert payload["elements"][0]["accessible_name"] == "Position Name: A to Z"
+    assert payload["elements"][0]["visible_label"] == "Position Name: A to Z"
+    assert client.snapshot_manager.get_element_metadata(
+        snapshot_id,
+        0,
+    )["accessible_name"] == "Position Name: A to Z"
+    assert client.snapshot_manager.get_element_metadata(
+        snapshot_id,
+        0,
+    )["normalized_text"] == "Position Name: A to Z"

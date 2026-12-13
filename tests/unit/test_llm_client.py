@@ -97,9 +97,15 @@ async def test_openai_request_uses_json_schema_format_and_user_agent(monkeypatch
     assert "single JSON object" in system_prompt
     assert "no extra keys" in system_prompt
     assert "no Markdown fences" in system_prompt
+    assert "actions array must contain only click, fill, or select" in system_prompt
+    assert "put every assert_* check in assertions" in system_prompt
     assert "do not invent speculative intermediate assertions" in system_prompt
     assert "assert_text checks visible DOM text (element.text), not aria-label" in system_prompt
     assert "assert_attribute with attribute='aria-label'" in system_prompt
+    assert "NEVER combine an assertion about the CURRENT page" in system_prompt
+    assert "emit ONLY that assertion first (actions: [], assertions: [...]," in system_prompt
+    assert "click the navigation link on the next turn" in system_prompt
+    assert "Do NOT repeat steps or assertions that history shows have already executed and passed" in system_prompt
     assert result.response.proposed_status == "CONTINUE"
     assert result.input_tokens == 4
     assert result.output_tokens == 2

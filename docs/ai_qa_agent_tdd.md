@@ -46,11 +46,11 @@ If the LLM makes a wrong or unsafe proposal, the deterministic layer blocks it. 
 Every workflow executes through the following deterministic 12-step pipeline:
 
 1. **Session & Config Initialization:** The Orchestrator loads trusted `config/settings.py` (including `allowed_domains`), generates a unique `execution_id`, validates `start_url` against `allowed_domains`, and opens an isolated browser session via `SeleniumMCPClient` (`start_browser` → `navigate`).
-2. **DOM Distillation & Mutation Hook:** The Orchestrator injects `dom_distiller.js` via `execute_script`. The script extracts visible, enabled, unobstructed interactive elements, computes relative XPaths, verifies uniqueness (`count == 1`), and attaches a lightweight `MutationObserver` change counter.
-3. **Snapshot Versioning & XPath Masking:** `SnapshotManager` assigns a new versioned `snapshot_id` (e.g., `page_001`), stores the local `{id: LocatorMetadata}` map in memory, and formats a stripped `ID|tag|label` list with **zero XPaths** for the LLM.
+2. **DOM Distillation & Mutation Hook:** The Orchestrator injects `dom_distiller.js` via `execute_script`. The script extracts visible, enabled, unobstructed interactive elements, normalizes accessible text, computes relative XPaths, verifies uniqueness (`match_count == 1`), and attaches a lightweight `MutationObserver` change counter. Native `<input type="button|submit|reset">` controls use the button role and derive their accessible label from ARIA naming, then `value`, then `title`, with default “Submit”/“Reset” labels for unnamed submit/reset controls. If a Tier-6 text locator is ambiguous, it may scope the text XPath to a unique stable ancestor such as a landmark, unique non-dynamic ID, or stable structural class; it must not use absolute document paths or generated/hash classes.
+3. **Snapshot Versioning & XPath Masking:** `SnapshotManager` assigns a new versioned `snapshot_id` (e.g., `page_001`), stores the local `{id: LocatorMetadata}` map in memory, and formats a stripped `ID|tag|label` list with **zero XPaths** for the LLM. The 120-row cap prioritizes goal relevance, keeps header/navigation content ahead of footer/tag-cloud content on ties, and preserves landmark context, including sidebars.
 4. **LLM Proposal (Intelligence):** The Orchestrator sends the current step goal, active `snapshot_id`, compact `ELEMENTS` list (wrapped in untrusted-data delimiters), and pruned history summary to the LLM. The LLM returns a strict JSON `LLMResponse` containing `proposed_status`, `actions`, and `assertions`.
 5. **Schema, Snapshot & Security Validation (Authority):** `PolicyEngine` validates the JSON against Pydantic models, rejects expired `snapshot_id` values, enforces `allowed_domains`, classifies action risk deterministically (`read_only`, `reversible_ui`, `state_changing`, `destructive`), and resolves any `value_ref` pointers locally from `os.environ`.
-6. **Pre-Action Locator Revalidation:** Immediately before each browser interaction, `LocatorEngine` checks the `MutationObserver` signal and revalidates that the target locator is still unique, visible, enabled, in-viewport, and unobstructed. If invalidated, it refreshes the snapshot instead of clicking blindly.
+6. **Pre-Action Locator Revalidation:** Immediately before each browser interaction, `LocatorEngine` checks the `MutationObserver` signal and revalidates that the target locator is still unique, visible, enabled, in-viewport, and unobstructed. It normalizes whitespace in both stored and live semantic text before comparison, so equivalent line-break/space formatting does not invalidate a locator. Live input-button metadata uses the same implicit button role and ARIA/value/title accessible-name precedence as DOM distillation. If invalidated, it refreshes the snapshot instead of clicking blindly.
 7. **Live Browser Execution (Selenium MCP):** `SeleniumMCPClient` executes the validated action (`interact`, `send_keys`, `navigate`) using the real XPath from local memory and Selenium explicit waits (`WebDriverWait`).
 8. **Two-Level Verification & Safe Recovery:**
    * **Execution Verification:** Confirms Selenium completed the interaction without exceptions.
@@ -159,6 +159,8 @@ HISTORY_SUMMARY:
 <<<UNTRUSTED_PAGE_ELEMENTS_END>>>
 ```
 
+Before prompt construction, sanitize `CURRENT_URL`: remove URL userinfo, preserve query parameter names while replacing every value with `[REDACTED]`, and omit the fragment. This sanitization is for the LLM prompt only; browser navigation, live URL assertions, action logging, and page-path grouping continue to use their runtime URLs.
+
 ### 5.3. Strict LLM Output Contract (`LLMResponse`)
 The LLM never outputs free-form `thought` strings, `idempotent` flags, or `COMPLETE` status:
 
@@ -178,6 +180,8 @@ The LLM never outputs free-form `thought` strings, `idempotent` flags, or `COMPL
 ```
 * **Allowed `proposed_status`:** `CONTINUE`, `PROPOSE_DONE`, `FAIL`, `NEED_HUMAN`.
 * **Allowed `cmd`:** `click`, `fill`, `select`, `assert_visible`, `assert_text`, `assert_url`, `assert_attribute`, `assert_count`, `assert_value`.
+* **Action placement:** `actions` contains only `click`, `fill`, and `select`; assertions belong in `assertions`. The orchestrator must still safely process a valid `assert_*` item if one appears in `actions`, at its exact position before subsequent actions.
+* **Multi-page turn planning:** Never combine an assertion about the current page with a navigation action to a different page in the same turn. Emit only the current-page assertion first with `actions: []` and `proposed_status: "CONTINUE"`, then navigate on the next turn. Do not repeat steps or assertions that history shows have already executed and passed.
 * **Allowed Assertion Operators:** `equals`, `contains`, `regex`, `gte`, `lte`, `not_visible`, `is_enabled`, `changed_from_previous`.
 
 ### 5.4. Locator Metadata & 4-Layer Validation
@@ -297,18 +301,25 @@ Authorizes `COMPLETE` **only** when:
 3. All mandatory assertions passed with verified outcomes.
 4. No `NEED_HUMAN` or policy-violation flags are active.
 
+Assign completion assertion IDs from the sequence of passed assertions, not from total attempts, so a failed assertion does not leave an unfillable required ID. Preserve a bounded history summary across turns with completed steps, passed assertion count, recent action/assertion outcomes, and the gate reason. If unresolved errors exist and the model proposes completion, fail without another execution turn. Also stop after two consecutive `PROPOSE_DONE`/`CONTINUE` gate results with the same reason and no change to executed-step or passed-assertion IDs: return `FAIL` when unresolved errors exist, otherwise `NEED_HUMAN`.
+
 ### 7.2. Deterministic Action-Risk Policy Engine (`policy_engine.py`)
-Tracks whether an action was **never dispatched**, **outcome confirmed**, or **outcome unknown**:
+Tracks each attempted action as exactly one of `never_dispatched`, `dispatched_outcome_confirmed`, or `dispatched_outcome_unknown`. The state is based on whether dispatch began and whether the browser/MCP outcome is known, not on the retry count.
 
 | Risk Class | Examples | Recovery Policy |
 | :--- | :--- | :--- |
-| **Read-Only** | Navigation links, search, pagination | Automatic retry permitted (max 3) after DOM refresh. |
+| **Read-Only** | Verified safe same-origin/allowlisted `<a href>` navigation, search | Automatic retry permitted (max 3) after DOM refresh when the outcome is confirmed. |
 | **Reversible UI Action** | Toggle filter, open dropdown, sort table | Retry only after verifying current UI state. |
 | **State-Changing Action** | Submit form, create record, update profile | Verify outcome first; **never** retry if outcome is unknown. |
 | **Destructive / Financial** | Delete record, process payment | Requires explicit transaction-safety hook or `NEED_HUMAN`. |
 
+Unknown or ambiguous clicks default to `state_changing`, not `reversible_ui`. Explicit destructive cues take precedence over navigation metadata; explicit state-changing cues also take precedence over a safe-link classification. A click is eligible for `read_only` link risk only after a live pre-action check confirms an anchor `href` that resolves to HTTP(S) and is same-origin or uses a host in trusted `allowed_domains`. Empty and local `#` links are allowed. Non-HTTP(S) schemes and untrusted hosts are blocked before the click.
+
+Automatic retry is always prohibited for `dispatched_outcome_unknown`, regardless of risk or error category. `never_dispatched` may be retried only when the classified error and risk permit it; `dispatched_outcome_confirmed` is eligible only under the retry rules for that risk. A timeout or transport failure after a browser action may have been sent is `dispatched_outcome_unknown`.
+
 ### 7.3. Defense-in-Depth Security & Sandboxing
 * **Outside-the-LLM Boundary:** All URLs, tool names, element IDs, and `value_ref` keys are validated deterministically in `policy_engine.py`.
+* **Navigation Protection:** Validate a discoverable anchor destination immediately before click, resolving relative URLs against the live current URL. Install a browser-side capture-phase guard against untrusted anchor destinations when supported; this is defense-in-depth, not a replacement for Python pre-click validation or post-navigation domain validation. The pinned MCP server's exposed API does not provide network request interception, so the page-side guard does not protect script-driven navigations or redirects.
 * **Zero Secret Exposure:** Secrets are resolved locally via `value_ref`, never sent to the LLM, and redacted from logs, exceptions, and screenshots.
 * **Sandboxed Script Execution:** Generated Python scripts are restricted to an AST import allowlist (`os`, `pytest`, `selenium.*`), validated statically, and executed in an isolated container (Gate 2) with non-production credentials.
 

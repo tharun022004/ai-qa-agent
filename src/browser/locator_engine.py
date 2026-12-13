@@ -82,6 +82,11 @@ class LocatorEngine:
         tag = str(element.get("tag", "")).lower()
         role = str(element.get("role", "")).lower()
         accessible_name = str(element.get("accessible_name") or element.get("label") or "")
+        input_type = str(element.get("type") or "text").lower()
+        input_button = (
+            tag == "input"
+            and input_type in {"button", "submit", "reset"}
+        )
 
         data_testid = element.get("data-testid")
         if data_testid:
@@ -113,6 +118,34 @@ class LocatorEngine:
 
         name = element.get("name")
         if role and accessible_name:
+            if input_button:
+                input_name_match = (
+                    f"@aria-label={self._xpath_literal(accessible_name)} "
+                    f"or @value={self._xpath_literal(accessible_name)} "
+                    f"or @title={self._xpath_literal(accessible_name)}"
+                )
+                if (
+                    input_type == "submit"
+                    and accessible_name == "Submit"
+                ):
+                    input_name_match += (
+                        " or (not(@aria-label) and not(@aria-labelledby) "
+                        "and not(@value) and not(@title))"
+                    )
+                elif input_type == "reset" and accessible_name == "Reset":
+                    input_name_match += (
+                        " or (not(@aria-label) and not(@aria-labelledby) "
+                        "and not(@value) and not(@title))"
+                    )
+                return LocatorMetadata(
+                    type="xpath",
+                    value=(
+                        f"//input[@type={self._xpath_literal(input_type)} "
+                        f"and ({input_name_match})]"
+                    ),
+                    stability_score="MEDIUM",
+                    rule_tier=4,
+                ), 4
             return LocatorMetadata(
                 type="xpath",
                 value=(
@@ -133,11 +166,18 @@ class LocatorEngine:
 
         label = element.get("visible_label") or element.get("label")
         if label:
+            label_match = (
+                f"normalize-space(.)={self._xpath_literal(str(label).strip())} "
+                f"or @aria-label={self._xpath_literal(str(label).strip())}"
+            )
+            if input_button:
+                label_match += (
+                    f" or @value={self._xpath_literal(str(label).strip())}"
+                )
             return LocatorMetadata(
                 type="xpath",
                 value=(
-                    f"//{tag}[normalize-space(.)={self._xpath_literal(str(label).strip())} "
-                    f"or @aria-label={self._xpath_literal(str(label).strip())}]"
+                    f"//{tag}[{label_match}]"
                 ),
                 stability_score="MEDIUM",
                 rule_tier=6,
@@ -206,10 +246,20 @@ class LocatorEngine:
         )
         for expected_key, actual_key in fields:
             expected_value = expected.get(expected_key)
-            if expected_value in (None, ""):
+            normalized_expected = re.sub(
+                r"\s+",
+                " ",
+                str(expected_value or ""),
+            ).strip().lower()
+            if not normalized_expected:
                 continue
             actual_value = actual.get(actual_key)
-            if str(actual_value or "").lower() != str(expected_value).lower():
+            normalized_actual = re.sub(
+                r"\s+",
+                " ",
+                str(actual_value or ""),
+            ).strip().lower()
+            if normalized_actual != normalized_expected:
                 raise LocatorSemanticMismatchError(
                     f"Semantic mismatch for {expected_key}: "
                     f"expected {expected_value!r}, got {actual_value!r}"

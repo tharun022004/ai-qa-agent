@@ -4,6 +4,12 @@ import asyncio
 from typing import Any
 
 from src.browser.locator_engine import LocatorEngine, LocatorValidationError
+from src.browser.mcp_client import (
+    ElementClickInterceptedAdapterError,
+    NoSuchElementAdapterError,
+    SchemaValidationAdapterError,
+    StaleElementAdapterError,
+)
 from src.browser.snapshot_manager import SnapshotManager
 from src.execution.action_logger import ActionLogger
 from src.execution.completion_gate import CompletionGate
@@ -49,6 +55,7 @@ class Orchestrator:
         self._executed_step_ids: set[int] = set()
         self._passed_assertion_ids: set[int] = set()
         self._assertion_count = 0
+        self._passed_assertion_count = 0
         self._unresolved_errors = False
         self._need_human = False
 
@@ -56,6 +63,45 @@ class Orchestrator:
         if not self._history:
             return ""
         return "\n".join(f"- {item}" for item in self._history[-5:])
+
+    def _record_turn_history(
+        self,
+        turn: int,
+        proposed_status: str,
+        decision_reason: str,
+        step_log_start: int,
+        assertion_log_start: int,
+    ) -> None:
+        recent_steps = self.action_logger.steps[step_log_start:]
+        recent_assertions = self.action_logger.assertions[assertion_log_start:]
+        action_summaries = [
+            f"{step.step_id}:{step.action}:{step.execution_status}/{step.verification_status}"
+            for step in recent_steps[:6]
+        ]
+        assertion_summaries = [
+            f"{assertion.step_id}:{assertion.cmd}:"
+            f"{'pass' if assertion.passed else 'fail'}"
+            for assertion in recent_assertions[:6]
+        ]
+        if len(recent_steps) > 6:
+            action_summaries.append(f"+{len(recent_steps) - 6} more")
+        if len(recent_assertions) > 6:
+            assertion_summaries.append(f"+{len(recent_assertions) - 6} more")
+
+        completed_steps = sorted(self._executed_step_ids)
+        if len(completed_steps) > 20:
+            completed_summary = f"{completed_steps[:20]} (+{len(completed_steps) - 20} more)"
+        else:
+            completed_summary = str(completed_steps)
+        entry = (
+            f"Turn {turn + 1}: {proposed_status}; "
+            f"completed_steps={completed_summary}; "
+            f"passed_assertions={len(self._passed_assertion_ids)}; "
+            f"actions=[{', '.join(action_summaries)}]; "
+            f"assertions=[{', '.join(assertion_summaries)}]; "
+            f"gate={decision_reason[:200]}"
+        )
+        self._history = [*self._history, entry[:1200]][-5:]
 
     @staticmethod
     def _assertion_operator_and_expected(
@@ -111,9 +157,14 @@ class Orchestrator:
         self,
         snapshot_id: str,
         element_id: int,
+        expected_metadata: dict[str, Any] | None = None,
+        validate_navigation: bool = False,
     ) -> LocatorMetadata:
         locator = self.snapshot_manager.lookup(snapshot_id, element_id)
-        metadata = self.snapshot_manager.get_element_metadata(snapshot_id, element_id)
+        metadata = expected_metadata or self.snapshot_manager.get_element_metadata(
+            snapshot_id,
+            element_id,
+        )
         result = await self.browser.execute_script(
             "return (function(){"
             f"const e=document.evaluate({locator.value!r},document,null,"
@@ -144,25 +195,48 @@ class Orchestrator:
             "let n=e.parentElement,context_container='';"
             "while(n){if(n.matches('form,section,[role=dialog],[aria-modal=true],main,nav')){"
             "context_container=n.tagName.toLowerCase()+(n.id?'#'+n.id:'');break;}n=n.parentElement;}"
-            "let role=e.getAttribute('role')||'';"
-            "if(!role){const tag=e.tagName.toLowerCase();"
+            "const norm=v=>String(v||'').replace(/\\s+/g,' ').trim();"
+            "const tag=e.tagName.toLowerCase();"
+            "const inputType=tag==='input'?norm(e.getAttribute('type')||'text').toLowerCase():'';"
+            "let role=norm(e.getAttribute('role')).toLowerCase();"
+            "if(!role){"
             "if(tag==='button')role='button';"
             "else if(tag==='a'&&e.hasAttribute('href'))role='link';"
             "else if(tag==='select')role='combobox';"
             "else if(tag==='option')role='option';"
-            "else if(tag==='input'){const type=(e.getAttribute('type')||'text').toLowerCase();"
-            "role=type==='checkbox'?'checkbox':(type==='radio'?'radio':'textbox');}"
+            "else if(tag==='input'){"
+            "role=['button','submit','reset'].indexOf(inputType)!==-1?'button':"
+            "(inputType==='checkbox'?'checkbox':(inputType==='radio'?'radio':'textbox'));}"
             "else if(tag==='textarea'||e.isContentEditable)role='textbox';}"
-            "let name=e.getAttribute('aria-label')||'';"
-            "if(!name&&e.labels&&e.labels.length){name=Array.from(e.labels).map(x=>x.textContent.trim()).join(' ');}"
-            "if(!name)name=(e.textContent||'').trim().replace(/\\\\s+/g,' ').slice(0,200);"
+            "let name=norm(e.getAttribute('aria-label'));"
+            "const labelledby=norm(e.getAttribute('aria-labelledby'));"
+            "if(!name&&labelledby){name=labelledby.split(/\\s+/).map(id=>{"
+            "const n=document.getElementById(id);return n?norm(n.textContent):'';"
+            "}).filter(Boolean).join(' ');}"
+            "if(!name&&tag==='input'&&['button','submit','reset'].indexOf(inputType)!==-1){"
+            "name=norm(e.getAttribute('value'));}"
+            "if(!name&&tag==='input'&&['button','submit','reset'].indexOf(inputType)!==-1){"
+            "name=norm(e.getAttribute('title'));}"
+            "if(!name&&tag==='input'&&inputType==='submit')name='Submit';"
+            "if(!name&&tag==='input'&&inputType==='reset')name='Reset';"
+            "if(!name&&e.labels&&e.labels.length){name=Array.from(e.labels).map(x=>norm(x.textContent)).filter(Boolean).join(' ');}"
+            "if(!name)name=norm(e.textContent).slice(0,200);"
+            "if(!name)name=norm(e.getAttribute('title'));"
+            "if(!name)name=norm(e.getAttribute('placeholder'));"
             "return {count:1,visible,enabled,obstructed:!unobstructed,"
             "unobstructed,obstruction_reason,tag:e.tagName.toLowerCase(),role,"
             "accessible_name:name,"
+            "href:e.tagName.toLowerCase()==='a'?e.getAttribute('href'):null,"
             "context_container};})();"
         )
         live = result if isinstance(result, dict) else {}
         self.locator_engine.revalidate(locator, live, expected_semantics=metadata)
+        if validate_navigation and live.get("tag") == "a":
+            current_url = await self.browser.get_current_url()
+            href = live.get("href")
+            metadata["href"] = href
+            metadata["current_url"] = current_url
+            self.policy_engine.validate_link_destination(current_url, href)
         return locator
 
     async def _record_pre_action_validation_failure(
@@ -205,6 +279,88 @@ class Orchestrator:
             })
         self._unresolved_errors = True
         self._need_human = True
+
+    async def _verify_planned_assertion(
+        self,
+        step_id: int,
+        assertion_dict: dict[str, Any],
+        turn_snapshot_id: str,
+        active_snapshot_id: str,
+        planned_targets: dict[int, dict[str, Any]],
+    ) -> tuple[str, str | None, bool]:
+        cmd = assertion_dict["cmd"]
+        locator_value = None
+        assertion_locator = None
+        planned_element_id = assertion_dict.get("id")
+        active_snapshot_id, refreshed = await self._refresh_if_mutated(
+            active_snapshot_id,
+        )
+        if planned_element_id is not None:
+            planned_element_id = int(planned_element_id)
+            original_metadata = planned_targets[planned_element_id]
+            element_id = planned_element_id
+            if active_snapshot_id != turn_snapshot_id or refreshed:
+                element_id = self.snapshot_manager.find_matching_element_id(
+                    active_snapshot_id,
+                    original_metadata,
+                )
+                if element_id is None:
+                    return (
+                        active_snapshot_id,
+                        f"Assertion target {planned_element_id} no longer "
+                        "matches uniquely after the DOM changed",
+                        False,
+                    )
+            assertion_locator = self.snapshot_manager.lookup(
+                active_snapshot_id,
+                element_id,
+            )
+            try:
+                assertion_locator = await self._pre_action_revalidate(
+                    active_snapshot_id,
+                    element_id,
+                )
+            except LocatorValidationError as exc:
+                await self._record_pre_action_validation_failure(
+                    step_id,
+                    active_snapshot_id,
+                    assertion_locator,
+                    exc,
+                    assertion=assertion_dict,
+                )
+                return active_snapshot_id, None, True
+            locator_value = assertion_locator.value
+
+        operator, expected = self._assertion_operator_and_expected(assertion_dict)
+        assertion_record = {
+            "step_id": step_id,
+            "cmd": cmd,
+            "locator": locator_value,
+            "by": "xpath",
+            "attribute": assertion_dict.get("attribute"),
+            "operator": operator,
+            "expected": expected,
+        }
+        result = await self.verifier.verify_assertion(assertion_record)
+        self._assertion_count += 1
+        self.action_logger.record_assertion({
+            "step_id": step_id,
+            "cmd": cmd,
+            "operator": operator,
+            "expected": expected,
+            "actual": result.actual,
+            "passed": result.passed,
+            "locator": assertion_locator,
+            "attribute": assertion_dict.get("attribute"),
+            "page_url": await self.browser.get_current_url(),
+        })
+        if result.passed:
+            self._passed_assertion_count += 1
+            self._passed_assertion_ids.add(self._passed_assertion_count)
+            self._executed_step_ids.add(step_id)
+        else:
+            self._unresolved_errors = True
+        return active_snapshot_id, None, False
 
     async def _after_transition_validate(self) -> None:
         current_url = await self.browser.get_current_url()
@@ -261,8 +417,15 @@ class Orchestrator:
 
             active_snapshot_id, payload, prompt_data = await self._refresh_snapshot()
             workflow_step_index = 0
+            previous_stagnant_done_reason: str | None = None
+            stagnant_done_count = 0
 
             for turn in range(self.max_turns):
+                turn_step_log_start = len(self.action_logger.steps)
+                turn_assertion_log_start = len(self.action_logger.assertions)
+                turn_executed_steps = set(self._executed_step_ids)
+                turn_passed_assertions = set(self._passed_assertion_ids)
+                turn_had_unresolved_errors = self._unresolved_errors
                 element_payload = self.snapshot_manager.format_llm_payload(
                     active_snapshot_id,
                     goal=workflow.steps[workflow_step_index],
@@ -291,6 +454,19 @@ class Orchestrator:
                     active_snapshot_id,
                     allowed_value_refs=workflow.value_refs,
                 )
+                if (
+                    turn_had_unresolved_errors
+                    and response.proposed_status == "PROPOSE_DONE"
+                ):
+                    self._record_turn_history(
+                        turn,
+                        response.proposed_status,
+                        "Unresolved workflow errors cannot be cleared",
+                        turn_step_log_start,
+                        turn_assertion_log_start,
+                    )
+                    status = "FAIL"
+                    break
 
                 turn_snapshot_id = active_snapshot_id
                 planned_targets: dict[int, dict[str, Any]] = {}
@@ -311,6 +487,25 @@ class Orchestrator:
                 replan_reason: str | None = None
                 for action in response.actions:
                     action_dict = action.model_dump()
+                    if action_dict["cmd"].startswith("assert_"):
+                        (
+                            active_snapshot_id,
+                            replan_reason,
+                            needs_human,
+                        ) = await self._verify_planned_assertion(
+                            step_id,
+                            action_dict,
+                            turn_snapshot_id,
+                            active_snapshot_id,
+                            planned_targets,
+                        )
+                        if needs_human:
+                            status = "NEED_HUMAN"
+                            break
+                        if replan_reason is not None:
+                            break
+                        continue
+
                     planned_element_id = (
                         int(action_dict["id"]) if "id" in action_dict else -1
                     )
@@ -360,6 +555,8 @@ class Orchestrator:
                             locator = await self._pre_action_revalidate(
                                 active_snapshot_id,
                                 element_id,
+                                expected_metadata=metadata,
+                                validate_navigation=action_dict["cmd"] == "click",
                             )
                         except LocatorValidationError as exc:
                             await self._record_pre_action_validation_failure(
@@ -380,10 +577,12 @@ class Orchestrator:
                             action_snapshot_id
                         ).get("current_url", "")
                         navigation_refreshed = False
+                        dispatch_state = "never_dispatched"
                         try:
                             action_page_url = await self.browser.get_current_url()
                             cmd = action_dict["cmd"]
                             if cmd == "click":
+                                dispatch_state = "dispatched_outcome_unknown"
                                 interaction_result = await self.browser.click(
                                     "xpath",
                                     locator.value,
@@ -392,6 +591,7 @@ class Orchestrator:
                                 secret = self.policy_engine.resolve_secret(
                                     action_dict["value_ref"]
                                 )
+                                dispatch_state = "dispatched_outcome_unknown"
                                 interaction_result = await self.browser.fill(
                                     "xpath",
                                     locator.value,
@@ -404,6 +604,7 @@ class Orchestrator:
                                     )
                                 else:
                                     value = action_dict["value"]
+                                dispatch_state = "dispatched_outcome_unknown"
                                 interaction_result = await self.browser.execute_script(
                                     "return (function(xpath,value){"
                                     "const e=document.evaluate(xpath,document,null,"
@@ -419,6 +620,8 @@ class Orchestrator:
                                 )
                             else:
                                 interaction_result = "Assertion handled separately"
+                            if cmd in {"click", "fill", "select"}:
+                                dispatch_state = "dispatched_outcome_confirmed"
 
                             destination_url = await self.browser.get_current_url()
                             if destination_url != action_page_url:
@@ -470,7 +673,20 @@ class Orchestrator:
                                     active_snapshot_id, payload, prompt_data = (
                                         await self._refresh_snapshot()
                                     )
-                            dispatch_state = "never_dispatched" if retry_count == 0 else "confirmed_failed"
+                            if isinstance(
+                                exc,
+                                (
+                                    NoSuchElementAdapterError,
+                                    StaleElementAdapterError,
+                                    ElementClickInterceptedAdapterError,
+                                    SchemaValidationAdapterError,
+                                ),
+                            ):
+                                dispatch_state = (
+                                    "never_dispatched"
+                                    if isinstance(exc, SchemaValidationAdapterError)
+                                    else "dispatched_outcome_confirmed"
+                                )
                             category = self.retry_manager.classify_error(exc)
                             decision = self.retry_manager.decide(
                                 risk,
@@ -509,6 +725,8 @@ class Orchestrator:
                                     locator = await self._pre_action_revalidate(
                                         active_snapshot_id,
                                         element_id,
+                                        expected_metadata=metadata,
+                                        validate_navigation=action_dict["cmd"] == "click",
                                     )
                                 except LocatorValidationError as validation_error:
                                     await self._record_pre_action_validation_failure(
@@ -524,6 +742,8 @@ class Orchestrator:
                             self._unresolved_errors = True
                             if decision.escalation == "NEED_HUMAN":
                                 self._need_human = True
+                            if decision.escalation in {"NEED_HUMAN", "FAIL"}:
+                                status = decision.escalation
                             if locator is not None:
                                 self.action_logger.record_step(
                                     step_id=step_id,
@@ -537,106 +757,55 @@ class Orchestrator:
                                     error_category=category.value,
                                 )
                             break
-                    if status == "NEED_HUMAN" or replan_reason is not None:
+                    if status in {"NEED_HUMAN", "FAIL"} or replan_reason is not None:
                         break
 
-                if status == "NEED_HUMAN":
+                if status in {"NEED_HUMAN", "FAIL"}:
                     break
                 if replan_reason is not None:
-                    self._history = [
-                        f"Turn {turn + 1}: {replan_reason}; re-plan against "
-                        f"the refreshed snapshot {active_snapshot_id}."
-                    ]
+                    self._record_turn_history(
+                        turn,
+                        response.proposed_status,
+                        f"{replan_reason}; re-plan against the refreshed snapshot "
+                        f"{active_snapshot_id}",
+                        turn_step_log_start,
+                        turn_assertion_log_start,
+                    )
                     if turn + 1 >= self.max_turns:
                         status = "NEED_HUMAN"
                         self._need_human = True
                         break
                     continue
 
-                for assertion_index, assertion in enumerate(response.assertions, start=1):
+                for assertion in response.assertions:
                     assertion_dict = assertion.model_dump()
-                    cmd = assertion_dict["cmd"]
-                    locator_value = None
-                    assertion_locator = None
-                    planned_element_id = assertion_dict.get("id")
-                    active_snapshot_id, refreshed = await self._refresh_if_mutated(
+                    (
                         active_snapshot_id,
+                        replan_reason,
+                        needs_human,
+                    ) = await self._verify_planned_assertion(
+                        step_id,
+                        assertion_dict,
+                        turn_snapshot_id,
+                        active_snapshot_id,
+                        planned_targets,
                     )
-                    if planned_element_id is not None:
-                        planned_element_id = int(planned_element_id)
-                        original_metadata = planned_targets[planned_element_id]
-                        element_id = planned_element_id
-                        if active_snapshot_id != turn_snapshot_id or refreshed:
-                            element_id = self.snapshot_manager.find_matching_element_id(
-                                active_snapshot_id,
-                                original_metadata,
-                            )
-                            if element_id is None:
-                                replan_reason = (
-                                    f"Assertion target {planned_element_id} no longer "
-                                    "matches uniquely after the DOM changed"
-                                )
-                                break
-                        assertion_locator = self.snapshot_manager.lookup(
-                            active_snapshot_id,
-                            element_id,
-                        )
-                        try:
-                            assertion_locator = await self._pre_action_revalidate(
-                                active_snapshot_id,
-                                element_id,
-                            )
-                        except LocatorValidationError as exc:
-                            await self._record_pre_action_validation_failure(
-                                step_id,
-                                active_snapshot_id,
-                                assertion_locator,
-                                exc,
-                                assertion=assertion_dict,
-                            )
+                    if needs_human or replan_reason is not None:
+                        if needs_human:
                             status = "NEED_HUMAN"
-                            break
-                        locator_value = assertion_locator.value
-
-                    assertion_record = {
-                        "step_id": step_id,
-                        "cmd": cmd,
-                        "locator": locator_value,
-                        "by": "xpath",
-                        "attribute": assertion_dict.get("attribute"),
-                    }
-                    operator, expected = self._assertion_operator_and_expected(
-                        assertion_dict
-                    )
-                    assertion_record["operator"] = operator
-                    assertion_record["expected"] = expected
-                    result = await self.verifier.verify_assertion(assertion_record)
-                    passed = result.passed
-                    self._assertion_count += 1
-                    self.action_logger.record_assertion({
-                        "step_id": step_id,
-                        "cmd": cmd,
-                        "operator": assertion_record["operator"],
-                        "expected": assertion_record["expected"],
-                        "actual": result.actual,
-                        "passed": passed,
-                        "locator": assertion_locator,
-                        "attribute": assertion_dict.get("attribute"),
-                        "page_url": await self.browser.get_current_url(),
-                    })
-                    if passed:
-                        self._passed_assertion_ids.add(self._assertion_count)
-                        self._executed_step_ids.add(step_id)
-                    else:
-                        self._unresolved_errors = True
+                        break
 
                 if status == "NEED_HUMAN":
                     break
                 if replan_reason is not None:
-                    self._history = [
-                        f"Turn {turn + 1}: {replan_reason}; re-plan against "
-                        f"the refreshed snapshot {active_snapshot_id}."
-                    ]
+                    self._record_turn_history(
+                        turn,
+                        response.proposed_status,
+                        f"{replan_reason}; re-plan against the refreshed snapshot "
+                        f"{active_snapshot_id}",
+                        turn_step_log_start,
+                        turn_assertion_log_start,
+                    )
                     if turn + 1 >= self.max_turns:
                         status = "NEED_HUMAN"
                         self._need_human = True
@@ -654,13 +823,53 @@ class Orchestrator:
                     need_human=self._need_human,
                 )
 
-                self._history = [f"Turn {turn + 1}: {response.proposed_status}"]
+                self._record_turn_history(
+                    turn,
+                    response.proposed_status,
+                    decision.reason,
+                    turn_step_log_start,
+                    turn_assertion_log_start,
+                )
                 if decision.complete:
                     status = "COMPLETE"
                     break
                 if decision.status in {"FAIL", "NEED_HUMAN"}:
                     status = decision.status
                     break
+                if (
+                    response.proposed_status == "PROPOSE_DONE"
+                    and self._unresolved_errors
+                ):
+                    status = "FAIL"
+                    break
+
+                if (
+                    response.proposed_status == "PROPOSE_DONE"
+                    and decision.status == "CONTINUE"
+                ):
+                    made_progress = (
+                        self._executed_step_ids != turn_executed_steps
+                        or self._passed_assertion_ids != turn_passed_assertions
+                    )
+                    if made_progress:
+                        previous_stagnant_done_reason = None
+                        stagnant_done_count = 0
+                    elif decision.reason == previous_stagnant_done_reason:
+                        stagnant_done_count += 1
+                    else:
+                        previous_stagnant_done_reason = decision.reason
+                        stagnant_done_count = 1
+
+                    if stagnant_done_count >= 2:
+                        if self._unresolved_errors:
+                            status = "FAIL"
+                        else:
+                            status = "NEED_HUMAN"
+                            self._need_human = True
+                        break
+                else:
+                    previous_stagnant_done_reason = None
+                    stagnant_done_count = 0
                 self.snapshot_manager.invalidate_snapshot(
                     active_snapshot_id,
                     "new orchestration turn",
