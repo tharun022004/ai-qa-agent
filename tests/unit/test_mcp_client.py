@@ -131,6 +131,60 @@ async def test_start_browser_uses_desktop_window_size():
     await client.close_session()
 
 
+@pytest.mark.asyncio
+async def test_headed_browser_is_positioned_and_focused():
+    session = mock_session()
+    session.call_tool.return_value = result("ok")
+    client = SeleniumMCPClient(session=session, headed=True)
+
+    await client.start_session("exec_headed_browser")
+
+    start_call = session.call_tool.call_args_list[0]
+    assert start_call.args[0] == "start_browser"
+    assert start_call.args[1]["options"]["headless"] is False
+    assert start_call.args[1]["options"]["arguments"] == [
+        "--no-sandbox",
+        "--disable-dev-shm-usage",
+        "--window-size=1440,900",
+        "--window-position=40,40",
+    ]
+    scripts = [
+        call.args[1]["script"]
+        for call in session.call_tool.call_args_list
+        if call.args[0] == "execute_script"
+    ]
+    assert any("window.focus()" in script for script in scripts)
+    assert any("window.moveTo(40,40)" in script for script in scripts)
+    assert any("window.resizeTo(1440,900)" in script for script in scripts)
+
+    await client.close_session()
+
+
+@pytest.mark.asyncio
+async def test_headed_setting_is_scoped_to_client_instance():
+    headed_session = mock_session()
+    headed_session.call_tool.return_value = result("ok")
+    headless_session = mock_session()
+    headless_session.call_tool.return_value = result("ok")
+    headed_client = SeleniumMCPClient(session=headed_session, headed=True)
+    headless_client = SeleniumMCPClient(session=headless_session)
+
+    await headed_client.start_session("exec_headed")
+    await headless_client.start_session("exec_headless")
+
+    headless_start = headless_session.call_tool.call_args_list[0]
+    assert headless_start.args[1]["options"]["headless"] is True
+    assert "--window-position=40,40" not in headless_start.args[1]["options"]["arguments"]
+    assert not any(
+        call.args[0] == "execute_script"
+        and "window.focus()" in call.args[1]["script"]
+        for call in headless_session.call_tool.call_args_list
+    )
+
+    await headed_client.close_session()
+    await headless_client.close_session()
+
+
 @pytest.mark.parametrize(
     "text,error_type",
     [
@@ -173,6 +227,10 @@ async def test_session_cleanup_on_start_failure():
         await client.start_session("exec_failure", headed=False)
 
     assert session.__aexit__.await_count == 1
+    assert any(
+        call.args[0] == "close_session"
+        for call in session.call_tool.call_args_list
+    )
 
 
 @pytest.mark.asyncio

@@ -12,3 +12,6 @@ __pycache__/
 
 # Logs
 logs/
+
+# Local workbench output
+output/web_runs/

@@ -81,7 +81,7 @@ class PolicyEngine:
     def validate_link_destination(self, current_url: str, href: str | None) -> str:
         self.validate_domain(current_url)
         if href is None:
-            raise DomainNotAllowedError("Link destination is missing")
+            return current_url
 
         raw_href = href.strip()
         if not raw_href or raw_href.startswith("#"):
@@ -175,13 +175,15 @@ class PolicyEngine:
         if cmd == "click":
             if (
                 str(metadata.get("tag", "")).lower() == "a"
-                and metadata.get("href") is not None
                 and metadata.get("current_url")
             ):
+                href = metadata.get("href")
+                if href is not None and not isinstance(href, str):
+                    return "state_changing"
                 try:
                     self.validate_link_destination(
                         str(metadata["current_url"]),
-                        str(metadata["href"]),
+                        href,
                     )
                 except DomainNotAllowedError:
                     return "state_changing"

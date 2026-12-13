@@ -1,0 +1,156 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>AI QA Agent Workbench</title>
+  <link rel="stylesheet" href="/static/styles.css">
+  <script defer src="/static/app.js"></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand-mark">QA</div>
+    <div>
+      <h1>AI QA Agent <span>Workbench</span></h1>
+      <p>Inspect pages, review verified scripts, and replay with zero LLM tokens.</p>
+    </div>
+    <div class="local-pill"><i></i> Local workspace</div>
+  </header>
+
+  <main class="workbench">
+    <aside class="launcher panel">
+      <div class="panel-heading">
+        <div>
+          <p class="eyebrow">WORKFLOW</p>
+          <h2>Launch discovery</h2>
+        </div>
+        <span class="step-number">01</span>
+      </div>
+
+      <label class="field-label" for="preset">Load example preset</label>
+      <select id="preset">
+        <option value="">Choose an example…</option>
+      </select>
+      <form id="run-form">
+        <label class="field-label" for="start-url">Target URL</label>
+        <input id="start-url" type="url" required placeholder="https://shop.example.com">
+
+        <label class="field-label" for="test-name">Test name <span class="muted">(optional)</span></label>
+        <input id="test-name" type="text" placeholder="Auto-generated from URL">
+
+        <label class="field-label" for="steps">Workflow steps <span class="muted">(one per line)</span></label>
+        <textarea id="steps" rows="5" required placeholder="Open the catalog&#10;Sort products by price"></textarea>
+
+        <label class="field-label" for="assertions">Expected assertions <span class="muted">(one per line)</span></label>
+        <textarea id="assertions" rows="3" placeholder="Cart URL is displayed&#10;Product is visible"></textarea>
+
+        <label class="field-label" for="domains">Extra allowed domains <span class="muted">(comma or line separated)</span></label>
+        <input id="domains" type="text" placeholder="checkout.example.com">
+
+        <div class="section-divider">
+          <span>Secret references</span>
+          <button id="add-secret" class="button button-quiet button-small" type="button">＋ Add secret</button>
+        </div>
+        <div id="secret-rows" class="secret-rows"></div>
+        <p class="field-help">Values stay in memory and are injected only into the discovery/replay process.</p>
+
+        <div class="section-divider"><span>LLM provider</span></div>
+        <label class="field-label" for="llm-base">Base URL</label>
+        <input id="llm-base" type="url" value="https://api.groq.com/openai/v1">
+        <div class="field-grid">
+          <div>
+            <label class="field-label" for="llm-model">Model</label>
+            <input id="llm-model" type="text" value="qwen/qwen3.8-27b">
+          </div>
+          <div>
+            <label class="field-label" for="fallback-models">Fallback models</label>
+            <input id="fallback-models" type="text" value="openai/gpt-oss-120b, openai/gpt-oss-20b">
+          </div>
+        </div>
+        <label class="field-label" for="api-key">API key</label>
+        <input id="api-key" type="password" autocomplete="new-password" placeholder="Stored in memory only">
+
+        <label class="check-row">
+          <input id="headed-discovery" type="checkbox">
+          <span><strong>Show live browser during AI discovery</strong><small>Visible Chrome window at 1440 × 900</small></span>
+        </label>
+        <button id="start-run" class="button button-primary button-wide" type="submit">
+          <span>Run AI Discovery &amp; Compile</span><span aria-hidden="true">→</span>
+        </button>
+        <p id="form-error" class="error-text" role="alert"></p>
+      </form>
+
+      <section class="recent-section">
+        <div class="section-divider"><span>Recent runs</span><button id="refresh-runs" class="icon-button" title="Refresh runs">↻</button></div>
+        <div id="recent-runs" class="recent-runs"><p class="empty-note">No runs yet.</p></div>
+      </section>
+    </aside>
+
+    <section class="workspace">
+      <div class="telemetry-grid">
+        <article class="telemetry-card status-card"><span>Status</span><strong id="metric-status" class="status-value">Ready</strong><small id="metric-name">Select or create a run</small></article>
+        <article class="telemetry-card"><span>Input tokens</span><strong id="metric-input">0</strong><small>Discovery only</small></article>
+        <article class="telemetry-card"><span>Output tokens</span><strong id="metric-output">0</strong><small>Discovery only</small></article>
+        <article class="telemetry-card"><span>LLM calls</span><strong id="metric-calls">0</strong><small>Replay uses zero</small></article>
+        <article class="telemetry-card"><span>Retry tokens</span><strong id="metric-retry">0</strong><small>Recovery overhead</small></article>
+      </div>
+
+      <section class="panel results-panel">
+        <nav class="tabs" aria-label="Run views">
+          <button class="tab active" data-tab="progress">Live Progress</button>
+          <button class="tab" data-tab="xpaths">Page-Wise XPaths</button>
+          <button class="tab" data-tab="scripts">Generated Scripts</button>
+          <button class="tab" data-tab="demo">Live Demo <span class="zero-tag">0 TOKENS</span></button>
+        </nav>
+
+        <section id="tab-progress" class="tab-content active">
+          <div class="view-heading">
+            <div><p class="eyebrow">EXECUTION TRACE</p><h2>Live progress</h2></div>
+            <span id="connection-state" class="connection-state">Waiting for a run</span>
+          </div>
+          <div id="timeline" class="timeline"><div class="empty-state"><span class="empty-icon">◷</span><h3>Progress appears here</h3><p>Start a discovery run to see browser and assertion events in real time.</p></div></div>
+        </section>
+
+        <section id="tab-xpaths" class="tab-content">
+          <div class="view-heading">
+            <div><p class="eyebrow">VERIFIED LOCATORS</p><h2>Page-wise XPaths</h2></div>
+            <input id="xpath-search" class="search-input" type="search" placeholder="Filter locators…">
+          </div>
+          <div id="xpath-groups" class="xpath-groups"><div class="empty-state"><h3>No verified locators yet</h3><p>Complete a discovery run to inspect its page-owned selectors.</p></div></div>
+        </section>
+
+        <section id="tab-scripts" class="tab-content">
+          <div class="view-heading">
+            <div><p class="eyebrow">COMPILED OUTPUT</p><h2>Generated scripts</h2></div>
+            <a id="download-suite" class="button button-secondary disabled" href="#">Download suite (.zip)</a>
+          </div>
+          <div class="script-layout">
+            <div id="file-tree" class="file-tree"><p class="empty-note">Generated files will appear here.</p></div>
+            <div class="code-card">
+              <div class="code-toolbar"><span id="current-file">Choose a generated file</span><button id="copy-file" class="button button-quiet button-small" disabled>Copy file</button></div>
+              <pre id="code-view"><code>Select a file to review its contents.</code></pre>
+            </div>
+          </div>
+          <button id="view-action-log" class="button button-quiet action-log-button" disabled>View sanitized action log</button>
+        </section>
+
+        <section id="tab-demo" class="tab-content">
+          <div class="view-heading">
+            <div><p class="eyebrow">STANDALONE SELENIUM</p><h2>Live Demo <span class="zero-tag">0 LLM TOKENS</span></h2></div>
+            <span id="replay-badge" class="badge badge-neutral">Not started</span>
+          </div>
+          <div class="demo-banner">
+            <div class="demo-icon">▶</div><div><strong>Replay the compiled test suite</strong><p>Runs generated pytest tests with no model request. A visible browser uses the same desktop viewport as discovery.</p></div>
+          </div>
+          <label class="check-row demo-check"><input id="visible-browser" type="checkbox" checked><span><strong>Visible Browser (1440 × 900)</strong><small>Uncheck to replay headlessly</small></span></label>
+          <div id="replay-secret-prompt" class="replay-secret-prompt"></div>
+          <button id="start-replay" class="button button-primary" disabled>Run Live Demo (0 Tokens) <span>→</span></button>
+          <div class="terminal-heading"><span>PYTEST OUTPUT</span><span id="replay-duration"></span></div>
+          <pre id="terminal" class="terminal"><code>Replay output will stream here.</code></pre>
+        </section>
+      </section>
+    </section>
+  </main>
+  <footer class="footer">AI QA Agent · Runs and secrets remain local to this workbench process.</footer>
+</body>
+</html>

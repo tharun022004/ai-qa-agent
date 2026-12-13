@@ -132,7 +132,22 @@ def build_parser() -> argparse.ArgumentParser:
     compile_parser.set_defaults(
         handler=lambda args: _compile_log(Path(args.action_log), Path(args.output))
     )
+
+    serve_parser = subparsers.add_parser(
+        "serve",
+        help="Serve the local browser inspection and script workbench",
+    )
+    serve_parser.add_argument("--host", default="127.0.0.1")
+    serve_parser.add_argument("--port", type=int, default=8080)
+    serve_parser.set_defaults(handler=_serve)
     return parser
+
+
+def _serve(args: argparse.Namespace) -> int:
+    import uvicorn
+
+    uvicorn.run("src.web.app:app", host=args.host, port=args.port)
+    return 0
 
 
 def main() -> int:

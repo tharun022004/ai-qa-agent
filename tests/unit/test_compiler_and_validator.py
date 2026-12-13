@@ -238,6 +238,13 @@ def test_generated_conftest_uses_desktop_chrome_viewport(tmp_path):
 
     assert 'options.add_argument("--window-size=1440,900")' in conftest
     assert "browser.set_window_size(1440, 900)" in conftest
+    assert 'options.add_argument("--window-position=40,40")' in conftest
+    assert 'os.getenv("AI_QA_DEMO_HOLD_SECONDS", "0")' in conftest
+    assert "browser.set_window_rect(x=40, y=40, width=1440, height=900)" in conftest
+    assert "browser.switch_to.window(browser.current_window_handle)" in conftest
+    assert 'os.getenv("AI_QA_HEADLESS", "1")' in conftest
+    assert "browser.execute_async_script(" in conftest
+    assert "if not headless:" in conftest
 
 
 def test_intermediate_page_assertion_is_emitted_before_navigation_step(tmp_path):

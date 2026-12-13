@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 import asyncio
-from typing import Any
+import inspect
+from typing import Any, Callable
 
 from src.browser.locator_engine import LocatorEngine, LocatorValidationError
 from src.browser.mcp_client import (
@@ -39,6 +40,7 @@ class Orchestrator:
         action_logger: ActionLogger,
         llm_client: LLMClient,
         max_turns: int = 20,
+        progress_callback: Callable[[dict[str, Any]], Any] | None = None,
     ) -> None:
         self.browser = browser
         self.snapshot_manager = snapshot_manager
@@ -50,6 +52,7 @@ class Orchestrator:
         self.action_logger = action_logger
         self.llm_client = llm_client
         self.max_turns = max_turns
+        self.progress_callback = progress_callback
         self._history: list[str] = []
         self._telemetry = TokenTelemetry()
         self._executed_step_ids: set[int] = set()
@@ -58,6 +61,13 @@ class Orchestrator:
         self._passed_assertion_count = 0
         self._unresolved_errors = False
         self._need_human = False
+
+    async def _emit_progress(self, event: str, **details: Any) -> None:
+        if self.progress_callback is None:
+            return
+        result = self.progress_callback({"event": event, **details})
+        if inspect.isawaitable(result):
+            await result
 
     def _history_prompt(self) -> str:
         if not self._history:
@@ -231,12 +241,14 @@ class Orchestrator:
         )
         live = result if isinstance(result, dict) else {}
         self.locator_engine.revalidate(locator, live, expected_semantics=metadata)
-        if validate_navigation and live.get("tag") == "a":
+        if validate_navigation:
             current_url = await self.browser.get_current_url()
-            href = live.get("href")
-            metadata["href"] = href
+            self.policy_engine.validate_domain(current_url)
             metadata["current_url"] = current_url
-            self.policy_engine.validate_link_destination(current_url, href)
+            if live.get("tag") == "a":
+                href = live.get("href")
+                metadata["href"] = href
+                self.policy_engine.validate_link_destination(current_url, href)
         return locator
 
     async def _record_pre_action_validation_failure(
@@ -354,6 +366,12 @@ class Orchestrator:
             "attribute": assertion_dict.get("attribute"),
             "page_url": await self.browser.get_current_url(),
         })
+        await self._emit_progress(
+            "assertion",
+            step_id=step_id,
+            command=cmd,
+            passed=result.passed,
+        )
         if result.passed:
             self._passed_assertion_count += 1
             self._passed_assertion_ids.add(self._passed_assertion_count)
@@ -407,6 +425,11 @@ class Orchestrator:
         status = "RUNNING"
         active_snapshot_id = ""
         try:
+            await self._emit_progress(
+                "status",
+                status="STARTING",
+                message="Starting isolated browser session",
+            )
             self.action_logger.set_start_url(workflow.start_url)
             self.policy_engine.validate_start_url(workflow.start_url)
             await self.browser.start_session(execution_id)
@@ -416,11 +439,21 @@ class Orchestrator:
             await self._after_transition_validate()
 
             active_snapshot_id, payload, prompt_data = await self._refresh_snapshot()
+            await self._emit_progress(
+                "status",
+                status="DISCOVERING",
+                message="Initial page snapshot is ready",
+            )
             workflow_step_index = 0
             previous_stagnant_done_reason: str | None = None
             stagnant_done_count = 0
 
             for turn in range(self.max_turns):
+                await self._emit_progress(
+                    "turn",
+                    turn=turn + 1,
+                    status="PLANNING",
+                )
                 turn_step_log_start = len(self.action_logger.steps)
                 turn_assertion_log_start = len(self.action_logger.assertions)
                 turn_executed_steps = set(self._executed_step_ids)
@@ -453,6 +486,13 @@ class Orchestrator:
                     response,
                     active_snapshot_id,
                     allowed_value_refs=workflow.value_refs,
+                )
+                await self._emit_progress(
+                    "proposal",
+                    turn=turn + 1,
+                    proposed_status=response.proposed_status,
+                    action_count=len(response.actions),
+                    assertion_count=len(response.assertions),
                 )
                 if (
                     turn_had_unresolved_errors
@@ -487,6 +527,13 @@ class Orchestrator:
                 replan_reason: str | None = None
                 for action in response.actions:
                     action_dict = action.model_dump()
+                    if not action_dict["cmd"].startswith("assert_"):
+                        await self._emit_progress(
+                            "step",
+                            step_id=step_id,
+                            action=action_dict["cmd"],
+                            status="RUNNING",
+                        )
                     if action_dict["cmd"].startswith("assert_"):
                         (
                             active_snapshot_id,
@@ -658,6 +705,12 @@ class Orchestrator:
                                     ),
                                 )
                             self._executed_step_ids.add(step_id)
+                            await self._emit_progress(
+                                "step",
+                                step_id=step_id,
+                                action=cmd,
+                                status="PASSED",
+                            )
                             break
                         except Exception as exc:
                             if not navigation_refreshed:
@@ -756,6 +809,13 @@ class Orchestrator:
                                     retry_count=retry_count,
                                     error_category=category.value,
                                 )
+                            await self._emit_progress(
+                                "step",
+                                step_id=step_id,
+                                action=action_dict["cmd"],
+                                status="FAILED",
+                                error_category=category.value,
+                            )
                             break
                     if status in {"NEED_HUMAN", "FAIL"} or replan_reason is not None:
                         break

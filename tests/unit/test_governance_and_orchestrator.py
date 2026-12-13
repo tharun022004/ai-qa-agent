@@ -171,6 +171,7 @@ def test_link_destinations_resolve_and_reject_untrusted_schemes_or_hosts():
         "https://staging.example.com/account/profile#details"
     )
     assert engine.validate_link_destination(current_url, "") == current_url
+    assert engine.validate_link_destination(current_url, None) == current_url
     assert engine.validate_link_destination(
         current_url,
         "https://www.saucedemo.com/inventory.html",
@@ -184,6 +185,15 @@ def test_link_destinations_resolve_and_reject_untrusted_schemes_or_hosts():
     ):
         with pytest.raises(DomainNotAllowedError):
             engine.validate_link_destination(current_url, href)
+
+    assert engine.classify_action(
+        {"cmd": "click", "id": 0},
+        {
+            "tag": "a",
+            "href": None,
+            "current_url": current_url,
+        },
+    ) == "read_only"
 
 
 @pytest.mark.parametrize("risk", ["state_changing", "destructive"])
@@ -888,7 +898,7 @@ def _planned_button(locator, label, item_context):
     }
 
 
-def _planned_link(locator: str, label: str, href: str):
+def _planned_link(locator: str, label: str, href: str | None):
     return {
         "_locator": LocatorMetadata(
             type="xpath",
@@ -897,7 +907,7 @@ def _planned_link(locator: str, label: str, href: str):
             rule_tier=1,
         ),
         "tag": "a",
-        "role": "link",
+        "role": "link" if href is not None else "",
         "accessible_name": label,
         "visible_label": label,
         "context_container": "nav#top-nav",
@@ -966,12 +976,12 @@ class SnapshotPlanLLMClient:
 
 
 class LinkSnapshotBrowser(MockOrchestratorBrowser):
-    def __init__(self, href: str):
+    def __init__(self, href: str | None):
         super().__init__()
         self.href = href
         self.revalidation_state.update({
             "tag": "a",
-            "role": "link",
+            "role": "link" if href is not None else "",
             "accessible_name": "Next",
             "context_container": "nav#top-nav",
             "href": href,
@@ -1323,6 +1333,37 @@ async def test_external_link_is_blocked_before_click(tmp_path):
 
     assert browser.click_count == 0
     assert browser.closed is True
+
+
+@pytest.mark.asyncio
+async def test_hrefless_spa_anchor_click_is_allowed_on_trusted_page(tmp_path):
+    browser = LinkSnapshotBrowser(None)
+    snapshot_manager = SnapshotManager()
+    browser.snapshot_manager = snapshot_manager
+    orchestrator = make_test_orchestrator(
+        browser,
+        snapshot_manager,
+        ActionLogger(
+            "exec_spa_anchor",
+            "spa anchor",
+            tmp_path / "spa_anchor.json",
+        ),
+        SnapshotPlanLLMClient([{
+            "proposed_status": "PROPOSE_DONE",
+            "actions": [{"cmd": "click", "id": 0}],
+        }]),
+    )
+    workflow = WorkflowInput(
+        test_name="spa anchor",
+        start_url="https://staging.example.com/login",
+        steps=["Open the shopping cart"],
+    )
+
+    result = await orchestrator.run(workflow)
+
+    assert result.status == "COMPLETE"
+    assert browser.click_count == 1
+    assert browser.current_url == "https://staging.example.com/orders"
 
 
 @pytest.mark.asyncio

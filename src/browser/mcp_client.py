@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import re
 from pathlib import Path
-from typing import Any, AsyncContextManager, Protocol
+from typing import Any, AsyncContextManager, Iterable, Protocol
 
 import jsonschema
 from mcp import ClientSession, StdioServerParameters
@@ -239,6 +239,8 @@ class SeleniumMCPClient:
         execution_id: str | None = None,
         locator_engine: LocatorEngine | None = None,
         snapshot_manager: SnapshotManager | None = None,
+        allowed_domains: Iterable[str] | None = None,
+        headed: bool = False,
     ) -> None:
         settings = load_settings()
         command = settings.mcp_server_command
@@ -256,6 +258,10 @@ class SeleniumMCPClient:
         self.resource_uris: list[str] = []
         self.locator_engine = locator_engine or LocatorEngine()
         self.snapshot_manager = snapshot_manager or SnapshotManager()
+        self.allowed_domains = (
+            set(allowed_domains) if allowed_domains is not None else None
+        )
+        self.headed = headed
 
     @staticmethod
     def _normalize_dom_text(value: Any) -> Any:
@@ -394,27 +400,37 @@ class SeleniumMCPClient:
     async def start_session(
         self,
         execution_id: str,
-        headed: bool = False,
+        headed: bool | None = None,
     ) -> str:
         self.execution_id = execution_id
+        show_browser = self.headed if headed is None else headed
         if not self._connected:
             await self.connect()
         try:
+            arguments = [
+                "--no-sandbox",
+                "--disable-dev-shm-usage",
+                "--window-size=1440,900",
+            ]
+            if show_browser:
+                arguments.append("--window-position=40,40")
+            self._active = True
             response = await self.call_tool(
                 "start_browser",
                 {
                     "browser": "chrome",
                     "options": {
-                        "headless": not headed,
-                        "arguments": [
-                            "--no-sandbox",
-                            "--disable-dev-shm-usage",
-                            "--window-size=1440,900",
-                        ],
+                        "headless": not show_browser,
+                        "arguments": arguments,
                     },
                 },
             )
-            self._active = True
+            if show_browser:
+                await self.execute_script(
+                    "window.moveTo(40,40);"
+                    "window.resizeTo(1440,900);"
+                    "window.focus();"
+                )
             await self.delete_cookie()
             await self.execute_script(
                 "window.localStorage?.clear(); window.sessionStorage?.clear();",
@@ -427,13 +443,23 @@ class SeleniumMCPClient:
     async def close_session(self) -> None:
         if not self._connected:
             return
+        cleanup_error: Exception | None = None
         try:
             if self._active:
-                await self.delete_cookie()
-                await self.call_tool("close_session", {})
+                try:
+                    await self.delete_cookie()
+                except Exception as exc:
+                    cleanup_error = exc
+                try:
+                    await self.call_tool("close_session", {})
+                except Exception as exc:
+                    if cleanup_error is None:
+                        cleanup_error = exc
         finally:
             self._active = False
             await self._disconnect_after_failure()
+        if cleanup_error is not None:
+            raise cleanup_error
 
     async def delete_cookie(self) -> str:
         if "delete_cookie" not in self.tool_schemas:
@@ -551,7 +577,12 @@ class SeleniumMCPClient:
     ) -> tuple[str, dict[str, Any], dict[str, Any]]:
         distiller_path = Path(__file__).with_name("dom_distiller.js")
         snippet = distiller_path.read_text(encoding="utf-8")
-        allowed_domains = json.dumps(sorted(load_settings().allowed_domain_set))
+        configured_domains = (
+            self.allowed_domains
+            if self.allowed_domains is not None
+            else load_settings().allowed_domain_set
+        )
+        allowed_domains = json.dumps(sorted(configured_domains))
         script = (
             "return (function(){"
             f"window.__AI_QA_ALLOWED_DOMAINS__={allowed_domains};"
