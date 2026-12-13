@@ -1,0 +1,18 @@
+{
+  "test_name": "demowebshop_homepage_search_slr_camera_and_cart",
+  "start_url": "https://demowebshop.tricentis.com/",
+  "steps": [
+    "Fill the Search store input box with SEARCH_QUERY",
+    "Click the Search button to submit the search",
+    "Click the Digital SLR Camera 12.2 Mpixel product link in the search results to open its product page",
+    "Click the Add to cart button on the product page",
+    "Click the Shopping cart link to open the shopping cart page"
+  ],
+  "value_refs": [
+    "SEARCH_QUERY"
+  ],
+  "expected_assertions": [
+    "URL contains /cart",
+    "Digital SLR Camera is visible in the shopping cart"
+  ]
+}

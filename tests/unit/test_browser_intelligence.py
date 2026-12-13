@@ -502,6 +502,99 @@ def test_payload_prioritizes_navigation_links_over_footer_tag_cloud_at_row_limit
     assert manager.get_element_metadata(snapshot_id, 125)["match_count"] == 1
 
 
+@pytest.mark.parametrize("goal", [
+    "Typing a catalog search",
+    "Filling the search field",
+    "Searching the catalog",
+    "Submitting the search form",
+])
+def test_search_goals_retain_relevant_form_controls_at_row_limit(goal):
+    manager = SnapshotManager()
+    elements = [
+        element(
+            f"//*[@id='link-{index}']",
+            tag="a",
+            role="link",
+            accessible_name=f"Catalog link {index}",
+            visible_label=f"Catalog link {index}",
+            landmark="nav",
+        )
+        for index in range(140)
+    ]
+    elements.extend([
+        element(
+            "//input[@value='Search store']",
+            tag="input",
+            role="",
+            accessible_name="Search store",
+            visible_label="Search store",
+            context_container="form#main-search",
+            type="text",
+            id=None,
+            name=None,
+            landmark="header",
+        ),
+        element(
+            "//button[normalize-space(.)='Search']",
+            tag="button",
+            role="button",
+            accessible_name="Search",
+            visible_label="Search",
+            type="submit",
+            landmark="header",
+        ),
+    ])
+
+    snapshot_id = manager.create_snapshot(elements)
+    payload = manager.format_llm_payload(
+        snapshot_id=snapshot_id,
+        goal=goal,
+        current_url="https://staging.example.com",
+    )
+    rows = [
+        line for line in payload.splitlines()
+        if line.partition("|")[0].isdigit() and "|" in line
+    ]
+
+    assert len(rows) == 120
+    assert "140|input|Search store [header]" in rows
+    assert "141|button|Search [header]" in rows
+    assert rows.index("140|input|Search store [header]") < 120
+    assert rows.index("141|button|Search [header]") < 120
+
+
+def test_text_input_static_value_is_valid_semantic_name(locator_engine):
+    expected = element(
+        "//input[@value='Search store']",
+        tag="input",
+        role="",
+        accessible_name="Search store",
+        visible_label="Search store",
+        context_container="form#main-search",
+        type="text",
+        id=None,
+        name=None,
+        **{"data-testid": None, "data-cy": None},
+    )
+    live_state = {
+        "count": 1,
+        "visible": True,
+        "enabled": True,
+        "obstructed": False,
+        "unobstructed": True,
+        "tag": "input",
+        "role": "textbox",
+        "accessible_name": "Search store",
+        "context_container": "form#main-search",
+    }
+
+    assert locator_engine.revalidate(
+        locator_engine.build_locator(expected)[0],
+        live_state,
+        expected_semantics=expected,
+    )
+
+
 def test_formatted_llm_payload_distinguishes_aria_label_from_visible_text():
     manager = SnapshotManager()
     snapshot_id = manager.create_snapshot([

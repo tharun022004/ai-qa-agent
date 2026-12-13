@@ -2,7 +2,38 @@ import urllib.parse
 
 import pytest
 
+from src.browser.locator_engine import LocatorEngine
 from src.browser.mcp_client import SeleniumMCPClient
+from src.execution.action_logger import ActionLogger
+from src.execution.completion_gate import CompletionGate
+from src.execution.policy_engine import PolicyEngine
+from src.execution.retry_manager import RetryManager
+from src.execution.verifier import Verifier
+from src.orchestration.orchestrator import Orchestrator
+
+
+SEARCH_FIXTURE = """
+<!doctype html>
+<html>
+  <body>
+    <header>
+      <form id="header-search-form">
+        <input type="SUBMIT" value="Search">
+      </form>
+    </header>
+    <main>
+      <form id="main-search-form">
+        <input type="text" value="Search store">
+        <input type="submit" value="Search">
+        <input type="text" placeholder="Search by SKU" title="Title should not win">
+        <textarea title="Search details"></textarea>
+        <input type="text" name="customerEmail">
+        <input type="text" name="ember123" id="search-query">
+      </form>
+    </main>
+  </body>
+</html>
+"""
 
 
 LOGIN_FIXTURE = """
@@ -207,5 +238,100 @@ async def test_live_mcp_selenium_dom_snapshot():
             "external_blocked": True,
             "local_anchor_allowed": True,
         }
+    finally:
+        await client.close_session()
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_live_search_controls_have_unique_names_and_scoped_locators():
+    data_url = (
+        "data:text/html;charset=utf-8,"
+        + urllib.parse.quote(SEARCH_FIXTURE)
+    )
+    client = SeleniumMCPClient(execution_id="exec_live_search_controls")
+    try:
+        await client.start_session("exec_live_search_controls", headed=False)
+        await client.navigate(data_url)
+        snapshot_id, payload, _ = await client.extract_dom_snapshot()
+
+        search_buttons = [
+            item for item in payload["elements"]
+            if item["tag"] == "input" and item["accessible_name"] == "Search"
+        ]
+        assert len(search_buttons) == 2
+        assert {
+            item["landmark"] for item in search_buttons
+        } == {"header", "main"}
+        assert {
+            item["context_container"] for item in search_buttons
+        } == {"form#header-search-form", "form#main-search-form"}
+        assert len({item["locator"] for item in search_buttons}) == 2
+
+        for item in search_buttons:
+            assert item["match_count"] == 1
+            form_id = (
+                "header-search-form"
+                if item["landmark"] == "header"
+                else "main-search-form"
+            )
+            assert form_id in item["locator"]
+            count = await client.execute_script(
+                "return document.evaluate(arguments[0],document,null,"
+                "XPathResult.ORDERED_NODE_SNAPSHOT_TYPE,null).snapshotLength;",
+                [item["locator"]],
+            )
+            assert count == 1
+
+        search_input = next(
+            item for item in payload["elements"]
+            if item["tag"] == "input"
+            and item.get("type") == "text"
+        )
+        assert search_input["accessible_name"] == "Search store"
+        assert search_input["visible_label"] == "Search store"
+        assert search_input["match_count"] == 1
+        await client.execute_script(
+            "document.querySelector('#main-search-form input[value=\"Search store\"]').value="
+            "'Typed query';"
+        )
+
+        locator_engine = client.locator_engine
+        orchestrator = Orchestrator(
+            browser=client,
+            snapshot_manager=client.snapshot_manager,
+            locator_engine=locator_engine,
+            policy_engine=PolicyEngine(),
+            verifier=Verifier(client),
+            retry_manager=RetryManager(),
+            completion_gate=CompletionGate(),
+            action_logger=ActionLogger(
+                "exec_live_search_controls",
+                "search controls",
+            ),
+            llm_client=object(),
+        )
+        search_input_id = search_input["id"]
+        locator = await orchestrator._pre_action_revalidate(
+            snapshot_id,
+            search_input_id,
+        )
+        assert locator.value == search_input["locator"]
+        assert {
+            item["accessible_name"] for item in payload["elements"]
+            if item.get("placeholder") == "Search by SKU"
+        } == {"Search by SKU"}
+        assert {
+            item["accessible_name"] for item in payload["elements"]
+            if item["tag"] == "textarea"
+        } == {"Search details"}
+        assert {
+            item["accessible_name"] for item in payload["elements"]
+            if item.get("name") == "customerEmail"
+        } == {"Customer Email"}
+        assert {
+            item["accessible_name"] for item in payload["elements"]
+            if item.get("name") == "ember123"
+        } == {"Search query"}
     finally:
         await client.close_session()

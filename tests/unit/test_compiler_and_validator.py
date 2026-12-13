@@ -1,7 +1,14 @@
 import ast
+import importlib.util
 from datetime import datetime, timezone
 
 import pytest
+from selenium.common.exceptions import (
+    ElementClickInterceptedException,
+    StaleElementReferenceException,
+    TimeoutException,
+)
+from selenium.webdriver.support.ui import WebDriverWait as SeleniumWebDriverWait
 
 from src.compiler.compiler import Compiler
 from src.compiler.ir_builder import IRBuildError, IRBuilder
@@ -327,3 +334,228 @@ def test_intermediate_page_assertion_is_emitted_before_navigation_step(tmp_path)
 
     assert home_assertion < home_navigation
     assert inventory_navigation < final_assertion
+
+
+@pytest.fixture(scope="module")
+def generated_click_targets(tmp_path_factory):
+    ir = TestWorkflowIR(
+        test_name="transient overlay click",
+        start_url="https://staging.example.com/",
+        pages=["HomePage"],
+        components=["SharedUiComponent"],
+        locators=[
+            IRLocator(
+                locator_ref="page_button",
+                page="HomePage",
+                type="id",
+                value="page-button",
+            ),
+            IRLocator(
+                locator_ref="component_button",
+                page="HomePage",
+                component="SharedUiComponent",
+                type="id",
+                value="component-button",
+            ),
+        ],
+        steps=[
+            IRStep(
+                step_id=1,
+                page="HomePage",
+                action="click",
+                locator_ref="page_button",
+            )
+        ],
+        assertions=[
+            IRAssertion(
+                step_id=1,
+                page="HomePage",
+                component="SharedUiComponent",
+                cmd="assert_visible",
+                locator_ref="component_button",
+                operator="equals",
+                expected=True,
+            )
+        ],
+    )
+    output = tmp_path_factory.mktemp("generated_click_targets")
+    Compiler().render(ir, output)
+    report = Validator().validate(ir, output)
+
+    targets = {"report": report}
+    for kind, path, class_name in (
+        ("page", output / "pages" / "home_page.py", "HomePage"),
+        (
+            "component",
+            output / "components" / "shared_ui_component.py",
+            "SharedUiComponent",
+        ),
+    ):
+        spec = importlib.util.spec_from_file_location(
+            f"generated_{kind}_click_target",
+            path,
+        )
+        assert spec is not None and spec.loader is not None
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        targets[kind] = (getattr(module, class_name), module)
+    return targets
+
+
+def test_compiled_page_objects_and_components_pass_all_validator_stages(
+    generated_click_targets,
+):
+    report = generated_click_targets["report"]
+    assert report.ir_valid is True
+    assert report.syntax_valid is True
+    assert report.imports_valid is True
+    assert report.collected is True
+
+
+class ClickTestElement:
+    def __init__(
+        self,
+        exception_type=None,
+        failures=0,
+        permanently_failing=False,
+    ):
+        self.exception_type = exception_type
+        self.failures = failures
+        self.permanently_failing = permanently_failing
+        self.click_attempts = 0
+        self.successful_clicks = 0
+
+    def is_displayed(self):
+        return True
+
+    def is_enabled(self):
+        return True
+
+    def click(self):
+        self.click_attempts += 1
+        if self.permanently_failing or self.failures:
+            if not self.permanently_failing:
+                self.failures -= 1
+            raise self.exception_type("temporary overlay")
+        self.successful_clicks += 1
+
+
+class ClickTestDriver:
+    def __init__(self, element):
+        self.element = element
+        self.scroll_scripts = []
+
+    def find_element(self, by, value):
+        return self.element
+
+    def execute_script(self, script, element):
+        assert element is self.element
+        self.scroll_scripts.append(script)
+
+
+@pytest.mark.parametrize(
+    ("target_kind", "locator_ref"),
+    [("page", "page_button"), ("component", "component_button")],
+)
+@pytest.mark.parametrize(
+    "transient_exception",
+    [ElementClickInterceptedException, StaleElementReferenceException],
+)
+def test_generated_click_retries_transient_browser_errors(
+    generated_click_targets,
+    monkeypatch,
+    target_kind,
+    locator_ref,
+    transient_exception,
+):
+    target_class, module = generated_click_targets[target_kind]
+    monkeypatch.setattr(
+        module,
+        "WebDriverWait",
+        lambda driver, timeout: SeleniumWebDriverWait(
+            driver,
+            timeout,
+            poll_frequency=0.001,
+        ),
+    )
+    element = ClickTestElement(transient_exception, failures=1)
+    driver = ClickTestDriver(element)
+    target = target_class(driver)
+    target.timeout = 0.05
+
+    target.click(locator_ref)
+
+    assert element.click_attempts == 2
+    assert element.successful_clicks == 1
+    assert driver.scroll_scripts == [
+        "arguments[0].scrollIntoView({block: 'center', inline: 'center'});",
+        "arguments[0].scrollIntoView({block: 'center', inline: 'center'});",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("target_kind", "locator_ref"),
+    [("page", "page_button"), ("component", "component_button")],
+)
+def test_generated_click_reraises_persistent_interception(
+    generated_click_targets,
+    monkeypatch,
+    target_kind,
+    locator_ref,
+):
+    target_class, module = generated_click_targets[target_kind]
+    monkeypatch.setattr(
+        module,
+        "WebDriverWait",
+        lambda driver, timeout: SeleniumWebDriverWait(
+            driver,
+            timeout,
+            poll_frequency=0.001,
+        ),
+    )
+    element = ClickTestElement(
+        ElementClickInterceptedException,
+        permanently_failing=True,
+    )
+    target = target_class(ClickTestDriver(element))
+    target.timeout = 0.02
+
+    with pytest.raises(ElementClickInterceptedException):
+        target.click(locator_ref)
+
+    assert element.click_attempts > 1
+    assert element.successful_clicks == 0
+
+
+@pytest.mark.parametrize(
+    ("target_kind", "locator_ref"),
+    [("page", "page_button"), ("component", "component_button")],
+)
+def test_generated_click_timeout_preserves_stale_element_cause(
+    generated_click_targets,
+    monkeypatch,
+    target_kind,
+    locator_ref,
+):
+    target_class, module = generated_click_targets[target_kind]
+    monkeypatch.setattr(
+        module,
+        "WebDriverWait",
+        lambda driver, timeout: SeleniumWebDriverWait(
+            driver,
+            timeout,
+            poll_frequency=0.001,
+        ),
+    )
+    element = ClickTestElement(
+        StaleElementReferenceException,
+        permanently_failing=True,
+    )
+    target = target_class(ClickTestDriver(element))
+    target.timeout = 0.02
+
+    with pytest.raises(TimeoutException) as exc_info:
+        target.click(locator_ref)
+
+    assert isinstance(exc_info.value.__cause__, StaleElementReferenceException)
+    assert element.click_attempts > 1

@@ -1,0 +1,130 @@
+{
+  "test_name": "demowebshop_search_slr_camera_and_cart",
+  "start_url": "https://demowebshop.tricentis.com/search",
+  "preconditions": [],
+  "teardown": [
+    "quit_webdriver"
+  ],
+  "pages": [
+    "SearchPage",
+    "DigitalSlrCameraPage",
+    "CartPage"
+  ],
+  "components": [],
+  "locators": [
+    {
+      "locator_ref": "element_1",
+      "page": "SearchPage",
+      "component": null,
+      "type": "xpath",
+      "value": "//*[@id='Q']"
+    },
+    {
+      "locator_ref": "element_2",
+      "page": "SearchPage",
+      "component": null,
+      "type": "xpath",
+      "value": "//div[contains(concat(' ',normalize-space(@class),' '),' search-input ')]//input[translate(@type,'ABCDEFGHIJKLMNOPQRSTUVWXYZ','abcdefghijklmnopqrstuvwxyz')='submit' and (normalize-space(.)='Search' or @aria-label='Search' or @value='Search' or @title='Search')]"
+    },
+    {
+      "locator_ref": "element_3",
+      "page": "SearchPage",
+      "component": null,
+      "type": "xpath",
+      "value": "//a[normalize-space(.)='Digital SLR Camera 12.2 Mpixel' or @aria-label='Digital SLR Camera 12.2 Mpixel']"
+    },
+    {
+      "locator_ref": "element_4",
+      "page": "DigitalSlrCameraPage",
+      "component": null,
+      "type": "xpath",
+      "value": "//*[@id='add-to-cart-button-18']"
+    },
+    {
+      "locator_ref": "element_5",
+      "page": "DigitalSlrCameraPage",
+      "component": null,
+      "type": "xpath",
+      "value": "//a[normalize-space(.)='Shopping cart (1)' or @aria-label='Shopping cart (1)']"
+    },
+    {
+      "locator_ref": "element_6",
+      "page": "CartPage",
+      "component": null,
+      "type": "xpath",
+      "value": "//*[@id='checkout']"
+    }
+  ],
+  "steps": [
+    {
+      "step_id": 1,
+      "page": "SearchPage",
+      "component": null,
+      "action": "fill",
+      "locator_ref": "element_1",
+      "value_ref": "SEARCH_QUERY",
+      "value": null
+    },
+    {
+      "step_id": 2,
+      "page": "SearchPage",
+      "component": null,
+      "action": "click",
+      "locator_ref": "element_2",
+      "value_ref": null,
+      "value": null
+    },
+    {
+      "step_id": 3,
+      "page": "SearchPage",
+      "component": null,
+      "action": "click",
+      "locator_ref": "element_3",
+      "value_ref": null,
+      "value": null
+    },
+    {
+      "step_id": 4,
+      "page": "DigitalSlrCameraPage",
+      "component": null,
+      "action": "click",
+      "locator_ref": "element_4",
+      "value_ref": null,
+      "value": null
+    },
+    {
+      "step_id": 5,
+      "page": "DigitalSlrCameraPage",
+      "component": null,
+      "action": "click",
+      "locator_ref": "element_5",
+      "value_ref": null,
+      "value": null
+    }
+  ],
+  "assertions": [
+    {
+      "step_id": 5,
+      "page": "CartPage",
+      "component": null,
+      "cmd": "assert_url",
+      "locator_ref": null,
+      "attribute": null,
+      "operator": "contains",
+      "expected": "/cart"
+    },
+    {
+      "step_id": 5,
+      "page": "CartPage",
+      "component": null,
+      "cmd": "assert_visible",
+      "locator_ref": "element_6",
+      "attribute": null,
+      "operator": "equals",
+      "expected": 1
+    }
+  ],
+  "environment_secret_refs": [
+    "SEARCH_QUERY"
+  ]
+}

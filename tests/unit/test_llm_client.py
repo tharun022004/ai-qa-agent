@@ -107,6 +107,7 @@ async def test_openai_request_uses_json_schema_format_and_user_agent(monkeypatch
     assert "click the navigation link on the next turn" in system_prompt
     assert "Do NOT repeat steps or assertions that history shows have already executed and passed" in system_prompt
     assert result.response.proposed_status == "CONTINUE"
+    assert result.model == "qa-model"
     assert result.input_tokens == 4
     assert result.output_tokens == 2
 
@@ -202,12 +203,50 @@ async def test_daily_or_exhausted_rate_limit_switches_to_fallback(
 
     assert result.response.proposed_status == "CONTINUE"
     assert models[-1] == "backup"
+    assert result.model == "backup"
     if retry_after:
         assert primary_attempts == 1
         assert delays == []
     else:
         assert primary_attempts == 4
         assert len(delays) == 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [502, 503, 504])
+async def test_transient_server_fallback_reports_responding_model(
+    monkeypatch,
+    status,
+):
+    models = []
+    delays = []
+
+    def fake_urlopen(request, timeout):
+        model = json.loads(request.data.decode("utf-8"))["model"]
+        models.append(model)
+        if model == "primary":
+            raise http_error(status, message="temporarily unavailable")
+        return success_response()
+
+    async def fake_sleep(seconds):
+        delays.append(seconds)
+
+    monkeypatch.setattr("src.orchestration.llm_client.urlopen", fake_urlopen)
+    monkeypatch.setattr(
+        "src.orchestration.llm_client.random.uniform",
+        lambda lower, upper: 0,
+    )
+    client = OpenAICompatibleLLMClient(
+        model="primary",
+        fallback_models=["backup"],
+    )
+    monkeypatch.setattr(client, "_sleep", fake_sleep)
+
+    result = await client.propose("Inspect the page.")
+
+    assert result.model == "backup"
+    assert models == ["primary", "primary", "primary", "backup"]
+    assert delays == [2, 4]
 
 
 @pytest.mark.asyncio

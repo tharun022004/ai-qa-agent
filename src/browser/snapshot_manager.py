@@ -70,6 +70,7 @@ class SnapshotManager:
             mapping[element_id] = {
                 "locator": locator,
                 "tag": str(element.get("tag", "")).lower(),
+                "type": str(element.get("type", "") or "").lower(),
                 "label": re.sub(r"\s+", " ", str(
                     element.get("visible_label")
                     or element.get("accessible_name")
@@ -279,6 +280,23 @@ class SnapshotManager:
         entries: list[dict[str, Any]] = []
         seen_elements: set[tuple[str, str, str, str, str]] = set()
         goal_terms = set(re.findall(r"[a-z0-9]+", goal.lower()))
+        goal_terms.update({
+            "searching": "search",
+            "searched": "search",
+            "typing": "type",
+            "typed": "type",
+            "filling": "fill",
+            "filled": "fill",
+            "submitting": "submit",
+            "submitted": "submit",
+        }[term] for term in tuple(goal_terms) if term in {
+            "searching", "searched", "typing", "typed",
+            "filling", "filled", "submitting", "submitted",
+        })
+        form_workflow = bool(re.search(
+            r"\b(type|typing|fill|filling|search|searching|submit|submitting|enter)\b",
+            goal.lower(),
+        ))
         for element_id in sorted(snapshot["mapping"]):
             record = snapshot["mapping"][element_id]
             tag = record["tag"] or "element"
@@ -350,6 +368,11 @@ class SnapshotManager:
                 "landmark": landmark,
                 "line": f"{element_id}|{tag}|{label}",
                 "relevance": sum(term in searchable_text for term in goal_terms),
+                "form_priority": int(
+                    form_workflow
+                    and tag in {"input", "textarea", "select", "button"}
+                    and sum(term in searchable_text for term in goal_terms) > 0
+                ),
             })
 
         selected_ids: set[int] = set()
@@ -367,6 +390,7 @@ class SnapshotManager:
         ranked_entries = sorted(
             entries,
             key=lambda entry: (
+                -entry["form_priority"],
                 -entry["relevance"],
                 LANDMARK_PRIORITY.get(entry["landmark"], 0),
                 entry["element_id"],

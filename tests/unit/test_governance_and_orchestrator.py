@@ -1386,12 +1386,14 @@ async def test_timeout_after_possible_dispatch_is_not_retried(tmp_path):
         "dispatch timeout",
         tmp_path / "dispatch_timeout.json",
     )
+    progress_events = []
     orchestrator = make_test_orchestrator(
         browser,
         snapshot_manager,
         logger,
         llm,
     )
+    orchestrator.progress_callback = progress_events.append
     workflow = WorkflowInput(
         test_name="dispatch timeout",
         start_url="https://staging.example.com/login",
@@ -1400,11 +1402,248 @@ async def test_timeout_after_possible_dispatch_is_not_retried(tmp_path):
 
     result = await orchestrator.run(workflow)
 
+    saved = json.loads(
+        (tmp_path / "dispatch_timeout.json").read_text(encoding="utf-8")
+    )
     assert result.status == "NEED_HUMAN"
     assert browser.click_count == 1
     assert len(llm.prompts) == 1
     assert result.steps[0].retry_count == 0
     assert result.steps[0].error_category == "timeout"
+    assert result.steps[0].error_reason == (
+        "Timed out after click may have dispatched"
+    )
+    assert saved["steps"][0]["error_reason"] == (
+        "Timed out after click may have dispatched"
+    )
+    failed_event = next(
+        event for event in progress_events
+        if event.get("event") == "step" and event.get("status") == "FAILED"
+    )
+    assert failed_event["error_reason"] == (
+        "Timed out after click may have dispatched"
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("command", "wrong_id", "right_id", "error_reason"),
+    [
+        (
+            "fill",
+            0,
+            1,
+            "Cannot fill non-editable <a> element 'Register'; "
+            "choose an editable input or textarea",
+        ),
+        (
+            "select",
+            1,
+            2,
+            "Cannot select option on non-select <input> element 'Email'; "
+            "choose a <select> or combobox element",
+        ),
+    ],
+)
+async def test_invalid_action_target_replans_and_recovers_on_next_turn(
+    tmp_path,
+    monkeypatch,
+    command,
+    wrong_id,
+    right_id,
+    error_reason,
+):
+    class ActionRecoveryBrowser(MockOrchestratorBrowser):
+        def __init__(self):
+            super().__init__()
+            self.fill_calls = []
+            self.select_calls = []
+
+        async def execute_script(self, script, args=None):
+            self.scripts.append(script)
+            if "MUTATION_VERSION" in script:
+                return self.mutation_version
+            if "tagName.toLowerCase()==='select'" in script:
+                self.select_calls.append(args)
+                return "Selected"
+            if "document.evaluate" in script:
+                states = {
+                    "//*[@id='register-link']": (
+                        "a", "link", "Register",
+                    ),
+                    "//*[@id='email']": (
+                        "input", "textbox", "Email",
+                    ),
+                    "//*[@id='country']": (
+                        "select", "combobox", "Country",
+                    ),
+                }
+                locator = next(
+                    locator for locator in states if locator in script
+                )
+                tag, role, accessible_name = states[locator]
+                return {
+                    "count": 1,
+                    "visible": True,
+                    "enabled": True,
+                    "obstructed": False,
+                    "unobstructed": True,
+                    "tag": tag,
+                    "role": role,
+                    "accessible_name": accessible_name,
+                    "context_container": "form#registration",
+                }
+            return True
+
+        async def extract_dom_snapshot(self):
+            elements = [
+                {
+                    "_locator": LocatorMetadata(
+                        type="xpath",
+                        value="//*[@id='register-link']",
+                        stability_score="HIGH",
+                        rule_tier=3,
+                    ),
+                    "tag": "a",
+                    "role": "link",
+                    "accessible_name": "Register",
+                    "visible_label": "Register",
+                    "context_container": "form#registration",
+                    "match_count": 1,
+                },
+                {
+                    "_locator": LocatorMetadata(
+                        type="xpath",
+                        value="//*[@id='email']",
+                        stability_score="HIGH",
+                        rule_tier=3,
+                    ),
+                    "tag": "input",
+                    "type": "text",
+                    "role": "textbox",
+                    "accessible_name": "Email",
+                    "visible_label": "Email",
+                    "context_container": "form#registration",
+                    "match_count": 1,
+                },
+                {
+                    "_locator": LocatorMetadata(
+                        type="xpath",
+                        value="//*[@id='country']",
+                        stability_score="HIGH",
+                        rule_tier=3,
+                    ),
+                    "tag": "select",
+                    "type": "",
+                    "role": "combobox",
+                    "accessible_name": "Country",
+                    "visible_label": "Country",
+                    "context_container": "form#registration",
+                    "match_count": 1,
+                },
+            ]
+            snapshot_id = self.snapshot_manager.create_snapshot(
+                elements,
+                mutation_version=self.mutation_version,
+                current_url=self.current_url,
+            )
+            payload = {"snapshot_id": snapshot_id, "elements": elements}
+            return (
+                snapshot_id,
+                payload,
+                {"prompt": self.snapshot_manager.format_llm_payload(
+                    snapshot_id,
+                    goal="Complete registration",
+                    current_url=self.current_url,
+                )},
+            )
+
+        async def fill(self, by, value, text, timeout_ms=None):
+            self.fill_calls.append((by, value, text))
+            return "Text entered"
+
+    class ActionRecoveryLLM:
+        def __init__(self):
+            self.prompts = []
+
+        async def propose(self, prompt):
+            self.prompts.append(prompt)
+            snapshot_id = prompt.splitlines()[0].split(": ", 1)[1]
+            element_id = wrong_id if len(self.prompts) == 1 else right_id
+            if command == "fill":
+                action = {
+                    "cmd": command,
+                    "id": element_id,
+                    "value_ref": "QA_EMAIL",
+                }
+            else:
+                action = {
+                    "cmd": command,
+                    "id": element_id,
+                    "value": "Canada",
+                }
+            response = LLMResponse.model_validate({
+                "snapshot_id": snapshot_id,
+                "proposed_status": (
+                    "CONTINUE"
+                    if len(self.prompts) == 1
+                    else "PROPOSE_DONE"
+                ),
+                "actions": [action],
+            })
+            return LLMResult(
+                response,
+                input_tokens=2,
+                output_tokens=1,
+                model="fallback-registration-model",
+            )
+
+    monkeypatch.setenv("QA_EMAIL", "qa@example.test")
+    browser = ActionRecoveryBrowser()
+    snapshot_manager = SnapshotManager()
+    browser.snapshot_manager = snapshot_manager
+    llm = ActionRecoveryLLM()
+    progress_events = []
+    orchestrator = make_test_orchestrator(
+        browser,
+        snapshot_manager,
+        ActionLogger(
+            f"exec_invalid_{command}_target",
+            f"invalid {command} target",
+            tmp_path / f"invalid_{command}_target.json",
+        ),
+        llm,
+    )
+    orchestrator.progress_callback = progress_events.append
+    workflow = WorkflowInput(
+        test_name=f"recover invalid {command} target",
+        start_url="https://staging.example.com/register",
+        steps=["Complete registration"],
+        value_refs=["QA_EMAIL"] if command == "fill" else [],
+    )
+
+    result = await orchestrator.run(workflow)
+
+    assert result.status == "COMPLETE"
+    assert len(llm.prompts) == 2
+    assert error_reason in llm.prompts[1]
+    replan_event = next(
+        event for event in progress_events
+        if event.get("event") == "step" and event.get("status") == "REPLAN"
+    )
+    assert replan_event["error_reason"] == error_reason
+    assert [
+        event["model"] for event in progress_events
+        if event.get("event") == "proposal"
+    ] == ["fallback-registration-model"] * 2
+    if command == "fill":
+        assert browser.fill_calls == [
+            ("xpath", "//*[@id='email']", "qa@example.test")
+        ]
+        assert browser.select_calls == []
+    else:
+        assert browser.fill_calls == []
+        assert browser.select_calls == [["//*[@id='country']", "Canada"]]
 
 
 @pytest.mark.asyncio

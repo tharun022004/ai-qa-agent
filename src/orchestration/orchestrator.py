@@ -113,6 +113,68 @@ class Orchestrator:
         )
         self._history = [*self._history, entry[:1200]][-5:]
 
+    def _sanitize_error_reason(self, message: str) -> str:
+        sanitized = self.policy_engine.redactor.redact(message)
+        sanitized = self.action_logger.redactor.redact(sanitized)
+        return " ".join(str(sanitized).split())[:1000]
+
+    def _action_target_error_reason(
+        self,
+        command: str,
+        metadata: dict[str, Any],
+    ) -> str | None:
+        tag = str(metadata.get("tag") or "unknown").lower()
+        role = str(metadata.get("role") or "").lower()
+        input_type = str(metadata.get("type") or "text").lower()
+        raw_label = (
+            metadata.get("accessible_name")
+            or metadata.get("label")
+            or metadata.get("visible_label")
+            or ""
+        )
+        label = " ".join(str(raw_label).split())[:100]
+        element_name = f" {label!r}" if label else ""
+
+        if command == "fill":
+            non_editable_types = {
+                "button",
+                "submit",
+                "reset",
+                "checkbox",
+                "radio",
+                "hidden",
+                "image",
+            }
+            editable_roles = {"textbox", "searchbox", "spinbutton"}
+            if tag == "input":
+                editable = (
+                    input_type not in non_editable_types
+                    and (not role or role in editable_roles)
+                )
+            elif tag == "textarea":
+                editable = not role or role in {"textbox", "searchbox"}
+            else:
+                editable = (
+                    tag not in {"a", "button", "select", "option"}
+                    and role in {"textbox", "searchbox"}
+                )
+            if not editable:
+                return self._sanitize_error_reason(
+                    f"Cannot fill non-editable <{tag}> element{element_name}; "
+                    "choose an editable input or textarea"
+                )
+
+        if command == "select":
+            selectable = tag == "select" or (
+                role == "combobox" and tag not in {"a", "button", "option"}
+            )
+            if not selectable:
+                return self._sanitize_error_reason(
+                    f"Cannot select option on non-select <{tag}> element"
+                    f"{element_name}; choose a <select> or combobox element"
+                )
+        return None
+
     @staticmethod
     def _assertion_operator_and_expected(
         assertion: dict[str, Any],
@@ -230,9 +292,27 @@ class Orchestrator:
             "if(!name&&tag==='input'&&inputType==='submit')name='Submit';"
             "if(!name&&tag==='input'&&inputType==='reset')name='Reset';"
             "if(!name&&e.labels&&e.labels.length){name=Array.from(e.labels).map(x=>norm(x.textContent)).filter(Boolean).join(' ');}"
+            "const textEntry=tag==='textarea'||(tag==='input'&&"
+            "['text','search'].indexOf(inputType)!==-1);"
+            "if(textEntry){"
+            "if(!name)name=norm(e.getAttribute('placeholder'));"
+            "if(!name)name=norm(e.getAttribute('title'));"
+            "if(!name)name=norm(e.getAttribute('value'));"
+            "const humanize=value=>{"
+            "const raw=norm(value);"
+            "if(!raw||/^(?:ember[0-9]+|react-?[0-9]+|mui-[0-9]+(?:-[0-9]+)*|"
+            ":[r0-9]+:|js-[0-9]+|[A-Za-z_-]*(?:[0-9]{6,}|[a-f0-9]{12,})"
+            "[A-Za-z0-9_-]*|[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-"
+            "[89ab][0-9a-f]{3}-[0-9a-f]{12}|[A-Za-z0-9_-]*(?:hash|generated|"
+            "random)[A-Za-z0-9_-]*)$/i.test(raw))return '';"
+            "return norm(raw.replace(/([a-z0-9])([A-Z])/g,'$1 $2')"
+            ".replace(/[_-]+/g,' ')).replace(/^\\w/,c=>c.toUpperCase());};"
+            "if(!name)name=humanize(e.getAttribute('name'));"
+            "if(!name)name=humanize(e.id);"
+            "}else{"
             "if(!name)name=norm(e.textContent).slice(0,200);"
             "if(!name)name=norm(e.getAttribute('title'));"
-            "if(!name)name=norm(e.getAttribute('placeholder'));"
+            "if(!name)name=norm(e.getAttribute('placeholder'));}"
             "return {count:1,visible,enabled,obstructed:!unobstructed,"
             "unobstructed,obstruction_reason,tag:e.tagName.toLowerCase(),role,"
             "accessible_name:name,"
@@ -408,16 +488,26 @@ class Orchestrator:
     async def _propose(
         self,
         prompt: str,
-    ) -> tuple[LLMResponse, int, int]:
+    ) -> tuple[LLMResponse, int, int, str | None]:
         result = await self.llm_client.propose(prompt)
         if hasattr(result, "response"):
-            return result.response, int(result.input_tokens), int(result.output_tokens)
+            return (
+                result.response,
+                int(result.input_tokens),
+                int(result.output_tokens),
+                getattr(result, "model", None),
+            )
         if isinstance(result, tuple):
             response, usage = result
             if isinstance(usage, dict):
-                return response, int(usage.get("input_tokens", 0)), int(usage.get("output_tokens", 0))
+                return (
+                    response,
+                    int(usage.get("input_tokens", 0)),
+                    int(usage.get("output_tokens", 0)),
+                    None,
+                )
         if isinstance(result, LLMResponse):
-            return result, 0, 0
+            return result, 0, 0, None
         raise ValueError("LLMClient returned an unsupported result")
 
     async def run(self, workflow: WorkflowInput) -> WorkflowExecutionLog:
@@ -475,7 +565,12 @@ class Orchestrator:
                 if "<html" in prompt.lower() or "//@" in prompt:
                     raise ValueError("XPath or raw HTML reached the LLM boundary")
 
-                response, input_tokens, output_tokens = await self._propose(prompt)
+                (
+                    response,
+                    input_tokens,
+                    output_tokens,
+                    model_name,
+                ) = await self._propose(prompt)
                 self._telemetry = TokenTelemetry(
                     input_tokens=self._telemetry.input_tokens + input_tokens,
                     output_tokens=self._telemetry.output_tokens + output_tokens,
@@ -493,6 +588,7 @@ class Orchestrator:
                     proposed_status=response.proposed_status,
                     action_count=len(response.actions),
                     assertion_count=len(response.assertions),
+                    model=model_name,
                 )
                 if (
                     turn_had_unresolved_errors
@@ -594,6 +690,20 @@ class Orchestrator:
                                 active_snapshot_id,
                                 element_id,
                             )
+                        target_error_reason = self._action_target_error_reason(
+                            action_dict["cmd"],
+                            metadata,
+                        )
+                        if target_error_reason is not None:
+                            replan_reason = target_error_reason
+                            await self._emit_progress(
+                                "step",
+                                step_id=step_id,
+                                action=action_dict["cmd"],
+                                status="REPLAN",
+                                error_reason=target_error_reason,
+                            )
+                            break
                         locator = self.snapshot_manager.lookup(
                             active_snapshot_id,
                             element_id,
@@ -797,6 +907,12 @@ class Orchestrator:
                                 self._need_human = True
                             if decision.escalation in {"NEED_HUMAN", "FAIL"}:
                                 status = decision.escalation
+                            error_reason = self._sanitize_error_reason(str(exc))
+                            if not error_reason:
+                                error_reason = self._sanitize_error_reason(
+                                    f"{type(exc).__name__}: "
+                                    "Action failed without additional detail"
+                                )
                             if locator is not None:
                                 self.action_logger.record_step(
                                     step_id=step_id,
@@ -808,6 +924,7 @@ class Orchestrator:
                                     verification_status="failed",
                                     retry_count=retry_count,
                                     error_category=category.value,
+                                    error_reason=error_reason,
                                 )
                             await self._emit_progress(
                                 "step",
@@ -815,6 +932,7 @@ class Orchestrator:
                                 action=action_dict["cmd"],
                                 status="FAILED",
                                 error_category=category.value,
+                                error_reason=error_reason,
                             )
                             break
                     if status in {"NEED_HUMAN", "FAIL"} or replan_reason is not None:

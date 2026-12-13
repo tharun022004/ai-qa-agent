@@ -19,6 +19,7 @@ class LLMResult:
     response: LLMResponse
     input_tokens: int = 0
     output_tokens: int = 0
+    model: str | None = None
 
 
 class LLMClient(Protocol):
@@ -238,4 +239,5 @@ class OpenAICompatibleLLMClient:
             response=llm_response,
             input_tokens=int(usage.get("prompt_tokens", 0)),
             output_tokens=int(usage.get("completion_tokens", 0)),
+            model=model,
         )

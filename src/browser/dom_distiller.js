@@ -123,6 +123,40 @@
         return labelText;
       }
     }
+    var isTextEntry = tag === "textarea" ||
+      (tag === "input" && ["text", "search"].indexOf(inputType) !== -1);
+    if (isTextEntry) {
+      var placeholder = normalizedText(element.getAttribute("placeholder"));
+      if (placeholder) {
+        return placeholder;
+      }
+      var title = normalizedText(element.getAttribute("title"));
+      if (title) {
+        return title;
+      }
+      var staticValue = normalizedText(element.getAttribute("value"));
+      if (staticValue) {
+        return staticValue;
+      }
+      var identifiers = [
+        element.getAttribute("name"),
+        element.id
+      ];
+      for (var index = 0; index < identifiers.length; index += 1) {
+        var identifier = identifiers[index];
+        if (!identifier || isDynamicId(identifier)) {
+          continue;
+        }
+        return normalizedText(identifier
+          .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+          .replace(/[_-]+/g, " ")
+          .replace(/\s+/g, " ")
+          .replace(/^\w/, function (character) {
+            return character.toUpperCase();
+          }));
+      }
+      return "";
+    }
     var text = normalizedText(element.textContent);
     if (text) {
       return text.slice(0, 200);
@@ -366,15 +400,36 @@
     ) {
       return false;
     }
-    return /^(?:header|top|nav|main|aside|sidebar|side|footer|category|content|block)(?:[-_][A-Za-z0-9]+)+$|^sidebar$/i
+    return /^(?:header|top|nav|main|aside|sidebar|side|footer|category|content|block|search|site|global|utility|primary|form|toolbar)(?:[-_][A-Za-z0-9]+)+$|^sidebar$/i
       .test(className);
   }
 
   function scopedLabelLocator(element, label) {
     var tag = element.tagName.toLowerCase();
     var labelLiteral = escapeXPathLiteral(label);
-    var target = "//" + tag + "[normalize-space(.)=" + labelLiteral +
-      " or @aria-label=" + labelLiteral + "]";
+    var inputType = tag === "input"
+      ? normalizedText(element.getAttribute("type") || "text").toLowerCase()
+      : "";
+    var nameMatches = [
+      "normalize-space(.)=" + labelLiteral,
+      "@aria-label=" + labelLiteral
+    ];
+    if (tag === "input" || tag === "textarea") {
+      nameMatches.push("@value=" + labelLiteral);
+      nameMatches.push("@title=" + labelLiteral);
+    }
+    var targetPredicate = nameMatches.join(" or ");
+    var inputTypePredicate = tag === "input"
+      ? "translate(@type,'ABCDEFGHIJKLMNOPQRSTUVWXYZ'," +
+        "'abcdefghijklmnopqrstuvwxyz')=" + escapeXPathLiteral(inputType)
+      : "";
+    if (tag === "input" && inputType === "text") {
+      inputTypePredicate = "(not(@type) or " + inputTypePredicate + ")";
+    }
+    var target = "//" + tag + "[" +
+      (tag === "input"
+        ? inputTypePredicate + " and (" + targetPredicate + ")"
+        : targetPredicate) + "]";
     var ancestor = element.parentElement;
     var depth = 0;
 
@@ -390,6 +445,14 @@
           "//*[@id=" + escapeXPathLiteral(ancestor.id) + "]"
         );
       }
+      ["data-testid", "data-test", "data-cy"].forEach(function (attribute) {
+        var value = normalizedText(ancestor.getAttribute(attribute));
+        if (value && !isDynamicId(value)) {
+          ancestorCandidates.push(
+            "//*[@" + attribute + "=" + escapeXPathLiteral(value) + "]"
+          );
+        }
+      });
       Array.prototype.forEach.call(ancestor.classList || [], function (className) {
         if (isStableStructuralClass(className)) {
           ancestorCandidates.push(
@@ -402,8 +465,11 @@
       if (["header", "nav", "main", "aside", "footer"].indexOf(tagName) !== -1) {
         ancestorCandidates.push("//" + tagName);
       }
+      if (tagName === "form") {
+        ancestorCandidates.push("//form");
+      }
       var role = normalizedText(ancestor.getAttribute("role")).toLowerCase();
-      if (["banner", "navigation", "main", "complementary", "contentinfo"].indexOf(role) !== -1) {
+      if (role) {
         ancestorCandidates.push(
           "//*[@role=" + escapeXPathLiteral(role) + "]"
         );
@@ -492,7 +558,8 @@
             " or (not(@aria-label) and not(@aria-labelledby) " +
             "and not(@value) and not(@title))";
         }
-        roleNameValue = "//input[@type=" +
+        roleNameValue = "//input[translate(@type," +
+          "'ABCDEFGHIJKLMNOPQRSTUVWXYZ','abcdefghijklmnopqrstuvwxyz')=" +
           escapeXPathLiteral(inputType) + " and (" + inputNameMatch + ")]";
       }
       candidates.push({
@@ -514,8 +581,9 @@
       var labelMatch = "normalize-space(.)=" +
         escapeXPathLiteral(accessibleName) + " or @aria-label=" +
         escapeXPathLiteral(accessibleName);
-      if (inputButton) {
-        labelMatch += " or @value=" + escapeXPathLiteral(accessibleName);
+      if (tag === "input" || tag === "textarea") {
+        labelMatch += " or @value=" + escapeXPathLiteral(accessibleName) +
+          " or @title=" + escapeXPathLiteral(accessibleName);
       }
       candidates.push({
         type: "label",
