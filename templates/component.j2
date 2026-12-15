@@ -1,6 +1,7 @@
 from selenium.webdriver.common.by import By
 from selenium.common.exceptions import (
     ElementClickInterceptedException,
+    NoSuchElementException,
     StaleElementReferenceException,
     TimeoutException,
 )
@@ -17,6 +18,68 @@ class {{ component.class_name }}:
             {{ locator.locator_ref|pyrepr }}: (By.{{ locator.by_constant }}, {{ locator.value|pyrepr }}),
 {% endfor %}
         }
+        self.context_chains = {
+{% for locator in component.locators if locator.context_chain %}
+            {{ locator.locator_ref|pyrepr }}: [
+{% for hop in locator.context_chain %}
+                {"type": {{ hop.type|pyrepr }}, "by": By.{{ hop.by_constant }}, "value": {{ hop.value|pyrepr }}},
+{% endfor %}
+            ],
+{% endfor %}
+        }
+
+    def _enter_context(self, locator_ref):
+        chain = self.context_chains.get(locator_ref, ())
+        current_root = self.driver
+        in_shadow = False
+        for hop in chain:
+            if hop["type"] == "iframe":
+                if in_shadow:
+                    frame_el = current_root.find_element(By.CSS_SELECTOR, hop["value"])
+                    self.driver.switch_to.frame(frame_el)
+                else:
+                    WebDriverWait(self.driver, self.timeout).until(
+                        EC.frame_to_be_available_and_switch_to_it((hop["by"], hop["value"]))
+                    )
+                current_root = self.driver
+                in_shadow = False
+            elif hop["type"] == "shadow":
+                host = (
+                    WebDriverWait(self.driver, self.timeout).until(
+                        EC.presence_of_element_located((By.CSS_SELECTOR, hop["value"]))
+                    )
+                    if current_root is self.driver
+                    else current_root.find_element(By.CSS_SELECTOR, hop["value"])
+                )
+                current_root = host.shadow_root
+                in_shadow = True
+        return current_root, in_shadow
+
+    def _with_context(self, locator_ref, action_fn):
+        chain = self.context_chains.get(locator_ref, ())
+        if not chain:
+            return action_fn(self.driver, False)
+        has_iframe = any(hop["type"] == "iframe" for hop in chain)
+        try:
+            current_root, in_shadow = self._enter_context(locator_ref)
+            return action_fn(current_root, in_shadow)
+        finally:
+            if has_iframe:
+                try:
+                    self.driver.switch_to.default_content()
+                except Exception:
+                    pass
+
+    def _find_in_root(self, current_root, in_shadow, locator_ref, clickable=False):
+        by, value = self.locators[locator_ref]
+        if not in_shadow and current_root is self.driver:
+            condition = (
+                EC.element_to_be_clickable((by, value))
+                if clickable
+                else EC.presence_of_element_located((by, value))
+            )
+            return WebDriverWait(self.driver, self.timeout).until(condition)
+        return current_root.find_element(By.CSS_SELECTOR, value)
 
     def _element(self, locator_ref, clickable=False):
         condition = (
@@ -33,13 +96,25 @@ class {{ component.class_name }}:
         def click_when_ready(_driver):
             nonlocal last_interception, last_stale_reference
             try:
-                element = self._element(locator_ref, clickable=True)
-                self.driver.execute_script(
-                    "arguments[0].scrollIntoView({block: 'center', inline: 'center'});",
-                    element,
-                )
-                element.click()
-                return True
+                if not self.context_chains.get(locator_ref):
+                    element = self._element(locator_ref, clickable=True)
+                    self.driver.execute_script(
+                        "arguments[0].scrollIntoView({block: 'center', inline: 'center'});",
+                        element,
+                    )
+                    element.click()
+                    return True
+
+                def run(current_root, in_shadow):
+                    element = self._find_in_root(current_root, in_shadow, locator_ref, clickable=True)
+                    self.driver.execute_script(
+                        "arguments[0].scrollIntoView({block: 'center', inline: 'center'});",
+                        element,
+                    )
+                    element.click()
+                    return True
+
+                return self._with_context(locator_ref, run)
             except ElementClickInterceptedException as exc:
                 last_interception = exc
                 return False
@@ -57,36 +132,85 @@ class {{ component.class_name }}:
             raise
 
     def fill(self, locator_ref, value):
-        element = WebDriverWait(self.driver, self.timeout).until(
-            EC.visibility_of_element_located(self.locators[locator_ref])
-        )
-        element.clear()
-        element.send_keys(value)
+        if not self.context_chains.get(locator_ref):
+            element = WebDriverWait(self.driver, self.timeout).until(
+                EC.visibility_of_element_located(self.locators[locator_ref])
+            )
+            element.clear()
+            element.send_keys(value)
+            return
+
+        def run(current_root, in_shadow):
+            element = self._find_in_root(current_root, in_shadow, locator_ref)
+            element.clear()
+            element.send_keys(value)
+
+        self._with_context(locator_ref, run)
 
     def select(self, locator_ref, value):
         from selenium.webdriver.support.ui import Select
-        Select(self._element(locator_ref)).select_by_visible_text(value)
+        if not self.context_chains.get(locator_ref):
+            Select(self._element(locator_ref)).select_by_visible_text(value)
+            return
+
+        def run(current_root, in_shadow):
+            Select(self._find_in_root(current_root, in_shadow, locator_ref)).select_by_visible_text(value)
+
+        self._with_context(locator_ref, run)
 
     def assertion_value(self, locator_ref, command, attribute=None):
         if command == "assert_url":
             return self.driver.current_url
-        if command == "assert_visible":
-            WebDriverWait(self.driver, self.timeout).until(
-                EC.visibility_of_element_located(self.locators[locator_ref])
-            )
-            return True
-        element = self._element(locator_ref)
-        if command == "assert_text":
-            return element.text
-        if command == "assert_attribute":
-            return element.get_attribute(attribute)
-        if command == "assert_count":
-            return len(self.driver.find_elements(*self.locators[locator_ref]))
-        if command == "assert_value":
-            return element.get_attribute("value")
-        raise ValueError("Unsupported assertion command: " + command)
+        if not self.context_chains.get(locator_ref):
+            if command == "assert_visible":
+                WebDriverWait(self.driver, self.timeout).until(
+                    EC.visibility_of_element_located(self.locators[locator_ref])
+                )
+                return True
+            element = self._element(locator_ref)
+            if command == "assert_text":
+                return element.text
+            if command == "assert_attribute":
+                return element.get_attribute(attribute)
+            if command == "assert_count":
+                return len(self.driver.find_elements(*self.locators[locator_ref]))
+            if command == "assert_value":
+                return element.get_attribute("value")
+            raise ValueError("Unsupported assertion command: " + command)
+
+        def run(current_root, in_shadow):
+            if command == "assert_count":
+                by, val = self.locators[locator_ref]
+                if in_shadow:
+                    return len(current_root.find_elements(By.CSS_SELECTOR, val))
+                return len(current_root.find_elements(by, val))
+            element = self._find_in_root(current_root, in_shadow, locator_ref)
+            if command == "assert_visible":
+                return element.is_displayed()
+            if command == "assert_text":
+                return element.text
+            if command == "assert_attribute":
+                return element.get_attribute(attribute)
+            if command == "assert_value":
+                return element.get_attribute("value")
+            raise ValueError("Unsupported assertion command: " + command)
+
+        return self._with_context(locator_ref, run)
 
     def is_not_visible(self, locator_ref):
-        return WebDriverWait(self.driver, self.timeout).until(
-            EC.invisibility_of_element_located(self.locators[locator_ref])
-        )
+        if not self.context_chains.get(locator_ref):
+            return WebDriverWait(self.driver, self.timeout).until(
+                EC.invisibility_of_element_located(self.locators[locator_ref])
+            )
+
+        def check_hidden(_driver):
+            def run(current_root, in_shadow):
+                try:
+                    element = self._find_in_root(current_root, in_shadow, locator_ref)
+                    return not element.is_displayed()
+                except NoSuchElementException:
+                    return True
+
+            return self._with_context(locator_ref, run)
+
+        return WebDriverWait(self.driver, self.timeout).until(check_hidden)

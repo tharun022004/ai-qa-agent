@@ -20,7 +20,7 @@ from src.models.action_log import (
     VerifiedActionStep,
     WorkflowExecutionLog,
 )
-from src.models.ir import IRAssertion, IRStep, TestWorkflowIR
+from src.models.ir import ContextHop, IRAssertion, IRLocator, IRStep, TestWorkflowIR
 from src.models.llm_contract import LLMResponse
 from src.models.workflow import AllowedMutation, WorkflowInput
 
@@ -355,3 +355,144 @@ def test_allowed_mutation_schema_and_frozen_approval_record():
     )
     with pytest.raises(ValidationError):
         approval.decision = "rejected"  # type: ignore[misc]
+
+
+def test_context_hop_enforces_css_only_shadow_and_backward_compatibility():
+    # Backward compatibility: legacy IRLocator & VerifiedActionStep default context_chain=[]
+    flat_locator = IRLocator(
+        locator_ref="btn",
+        page="HomePage",
+        type="xpath",
+        value="//*[@id='btn']",
+    )
+    assert flat_locator.context_chain == []
+
+    # Reject XPath on shadow ContextHop
+    with pytest.raises(ValidationError, match="strategy='css'"):
+        ContextHop(type="shadow", locator="//custom-card", strategy="xpath")
+
+    # Reject XPath target locator when shadow hop is present
+    shadow_hop = ContextHop(type="shadow", locator="custom-card", strategy="css")
+    with pytest.raises(ValidationError, match="type='css'"):
+        IRLocator(
+            locator_ref="inner_btn",
+            page="HomePage",
+            type="xpath",
+            value="//button",
+            context_chain=[shadow_hop],
+        )
+
+    # Reject XPath iframe hop nested after a shadow hop
+    with pytest.raises(ValidationError, match="strategy='css'"):
+        IRLocator(
+            locator_ref="nested_btn",
+            page="HomePage",
+            type="css",
+            value="button.save",
+            context_chain=[
+                shadow_hop,
+                ContextHop(type="iframe", locator="//iframe", strategy="xpath"),
+            ],
+        )
+
+    # Valid nested iframe -> shadow -> css target
+    valid = IRLocator(
+        locator_ref="shadow_save",
+        page="HomePage",
+        type="css",
+        value="button.save",
+        context_chain=[
+            ContextHop(type="iframe", locator="iframe#checkout", strategy="css"),
+            shadow_hop,
+        ],
+    )
+    assert len(valid.context_chain) == 2
+
+
+def test_legacy_json_without_context_chain_deserializes_cleanly():
+    legacy_log_json = json.dumps({
+        "execution_id": "exec_legacy_001",
+        "test_name": "legacy_checkout",
+        "status": "COMPLETE",
+        "start_url": "https://staging.example.com/cart",
+        "steps": [
+            {
+                "step_id": 1,
+                "snapshot_id": "page_001",
+                "page_url": "https://staging.example.com/cart",
+                "action": "click",
+                "locator": {
+                    "type": "xpath",
+                    "value": "//*[@id='checkout']",
+                    "stability_score": "HIGH",
+                    "rule_tier": 3,
+                },
+                "execution_status": "success",
+                "verification_status": "passed",
+                "timestamp": "2026-01-01T00:00:00Z",
+            }
+        ],
+        "assertions": [
+            {
+                "step_id": 1,
+                "cmd": "assert_text",
+                "operator": "equals",
+                "expected": "Order Summary",
+                "actual": "Order Summary",
+                "passed": True,
+                "locator": {
+                    "type": "xpath",
+                    "value": "//h1",
+                    "stability_score": "MEDIUM",
+                    "rule_tier": 6,
+                },
+                "page_url": "https://staging.example.com/checkout",
+            }
+        ],
+    })
+    parsed_log = WorkflowExecutionLog.model_validate_json(legacy_log_json)
+    assert parsed_log.steps[0].context_chain == []
+    assert parsed_log.assertions[0].context_chain == []
+
+    legacy_ir_json = json.dumps({
+        "test_name": "legacy_checkout",
+        "start_url": "https://staging.example.com/cart",
+        "pages": ["CartPage"],
+        "components": [],
+        "steps": [
+            {
+                "step_id": 1,
+                "action": "click",
+                "page": "CartPage",
+                "locator_ref": "checkout_btn",
+            }
+        ],
+        "assertions": [
+            {
+                "step_id": 1,
+                "cmd": "assert_text",
+                "operator": "equals",
+                "expected": "Order Summary",
+                "page": "CartPage",
+                "locator_ref": "heading",
+            }
+        ],
+        "locators": [
+            {
+                "locator_ref": "checkout_btn",
+                "page": "CartPage",
+                "type": "xpath",
+                "value": "//*[@id='checkout']",
+            },
+            {
+                "locator_ref": "heading",
+                "page": "CartPage",
+                "type": "xpath",
+                "value": "//h1",
+            },
+        ],
+    })
+    parsed_ir = TestWorkflowIR.model_validate_json(legacy_ir_json)
+    assert parsed_ir.steps[0].context_chain == []
+    assert parsed_ir.assertions[0].context_chain == []
+    assert all(loc.context_chain == [] for loc in parsed_ir.locators)

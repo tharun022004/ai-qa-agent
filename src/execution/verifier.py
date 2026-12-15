@@ -284,6 +284,15 @@ class Verifier:
 
     async def _read_actual(self, assertion: Mapping[str, Any]) -> Any:
         cmd = assertion["cmd"]
+        context_chain = assertion.get("context_chain") or []
+        if context_chain and cmd != "assert_url" and hasattr(self.browser, "read_element_in_context"):
+            return await self.browser.read_element_in_context(
+                cmd,
+                assertion.get("by", "xpath"),
+                assertion["locator"],
+                context_chain,
+                attribute=assertion.get("attribute"),
+            )
         if cmd == "assert_visible":
             by = assertion.get("by", "xpath")
             value = assertion["locator"]

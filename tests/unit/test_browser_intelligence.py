@@ -763,3 +763,98 @@ def test_snapshot_scopes_to_visible_modal_and_falls_back_to_full_page_on_retry()
     assert "Background 0" in retry_payload
     assert "105|button|Confirm [main]|[in-modal]" in retry_payload
     assert len(retry_rows) == 106
+
+
+def test_locator_engine_css_shadow_validation_and_context_snapshot_flags(locator_engine):
+    from src.browser.capability_matrix import BrowserCapabilityMatrix
+    from src.models.ir import ContextHop
+
+    css_loc, tier = locator_engine.build_css_locator({
+        "tag": "button",
+        "role": "button",
+        "accessible_name": "Save",
+        "data-testid": "shadow-save",
+    })
+    assert css_loc.type == "css"
+    assert css_loc.value == '[data-testid="shadow-save"]'
+    assert tier == 1
+
+    chain = [
+        ContextHop(type="iframe", locator="iframe#app", strategy="css"),
+        ContextHop(type="shadow", locator="my-widget", strategy="css"),
+    ]
+    assert locator_engine.validate_context_chain(chain, css_loc) == chain
+
+    xpath_loc = LocatorMetadata(type="xpath", value="//button", stability_score="LOW", rule_tier=8)
+    with pytest.raises(Exception, match="type='css'"):
+        locator_engine.validate_context_chain(chain, xpath_loc)
+
+    manager = SnapshotManager()
+    sid = manager.create_snapshot([
+        {
+            "tag": "button",
+            "role": "button",
+            "accessible_name": "Toggle menu",
+            "visible_label": "Toggle menu",
+            "locator_type": "css",
+            "locator": '[data-testid="toggle"]',
+            "rule_tier": 1,
+            "stability_score": "HIGH",
+            "aria_expanded": "true",
+            "aria_controls": "menu-list",
+            "context_chain": [hop.model_dump() for hop in chain],
+        }
+    ])
+    payload = manager.format_llm_payload(sid, "Open menu", "https://staging.example.com")
+    assert "0|button|Toggle menu|[expanded,in-shadow,in-iframe]" in payload
+    assert "//@" not in payload
+
+    # Guardrail #3: Capability matrix reports unsupported for closed Shadow DOM and
+    # never marks mocked/unverified capabilities as supported
+    matrix = BrowserCapabilityMatrix.evaluate(
+        accessibility_source="js_fallback",
+        closed_shadow_detected=True,
+    )
+    assert set(matrix.keys()) == {
+        "open_shadow_dom",
+        "closed_shadow_dom",
+        "same_origin_iframe",
+        "cross_origin_iframe",
+        "nested_iframe_shadow_dom",
+        "accessibility_inspection",
+        "virtualized_tables",
+    }
+    assert matrix["closed_shadow_dom"].status == "unsupported"
+    assert matrix["open_shadow_dom"].status == "partially_supported"
+    assert matrix["same_origin_iframe"].status == "partially_supported"
+    assert matrix["cross_origin_iframe"].status == "partially_supported"
+    assert matrix["nested_iframe_shadow_dom"].status == "partially_supported"
+    assert matrix["accessibility_inspection"].status == "partially_supported"
+    assert matrix["virtualized_tables"].status == "partially_supported"
+
+    # Even with all live_*_verified flags enabled, structural limits remain guarded
+    live_matrix = BrowserCapabilityMatrix.evaluate(
+        accessibility_source="mcp_resource",
+        live_open_shadow_verified=True,
+        live_same_origin_iframe_verified=True,
+        live_cross_origin_iframe_verified=True,
+        live_nested_chain_verified=True,
+        live_accessibility_verified=True,
+        live_virtualized_verified=True,
+        closed_shadow_detected=True,
+    )
+    assert live_matrix["closed_shadow_dom"].status == "unsupported"
+    assert live_matrix["cross_origin_iframe"].status == "partially_supported"
+    assert live_matrix["virtualized_tables"].status == "partially_supported"
+    assert live_matrix["open_shadow_dom"].status == "supported"
+    assert live_matrix["same_origin_iframe"].status == "supported"
+    assert live_matrix["nested_iframe_shadow_dom"].status == "supported"
+    assert live_matrix["accessibility_inspection"].status == "supported"
+
+    distiller_text = Path("src/browser/dom_distiller.js").read_text(encoding="utf-8")
+    assert "function buildCssLocator" in distiller_text
+    assert "function getAccessibilityDetails" in distiller_text
+    assert "function detectVirtualizedContainers" in distiller_text
+    assert "function readVirtualizedRows" in distiller_text
+    assert "closed_shadow_hosts" in distiller_text
+    assert "cross_origin_iframes" in distiller_text

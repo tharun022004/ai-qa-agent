@@ -27,7 +27,7 @@ from src.models.action_log import (
     VerifiedActionStep,
     WorkflowExecutionLog,
 )
-from src.models.ir import IRAssertion, IRLocator, IRStep, TestWorkflowIR
+from src.models.ir import ContextHop, IRAssertion, IRLocator, IRStep, TestWorkflowIR
 
 
 def verified_log(status="COMPLETE", locator_value="//*[@id='pending']"):
@@ -626,3 +626,317 @@ def test_stage_two_egress_rules_and_container_command_isolation(tmp_path):
             secret_env={},
             visible_browser=True,
         )
+
+
+def test_compiler_renders_nested_context_chains_with_css_shadow_and_finally_cleanup_ast(
+    tmp_path,
+):
+    chain = [
+        ContextHop(type="iframe", locator="iframe#outer", strategy="css"),
+        ContextHop(type="shadow", locator="custom-shell", strategy="css"),
+        ContextHop(type="iframe", locator="iframe.inner-frame", strategy="css"),
+        ContextHop(type="shadow", locator="inner-card", strategy="css"),
+    ]
+    locator = LocatorMetadata(
+        type="css",
+        value='[data-testid="confirm-btn"]',
+        stability_score="HIGH",
+        rule_tier=1,
+    )
+    step = VerifiedActionStep(
+        step_id=1,
+        snapshot_id="page_001",
+        page_url="http://127.0.0.1:8000/checkout",
+        action="click",
+        locator=locator,
+        execution_status="success",
+        verification_status="passed",
+        timestamp=datetime.now(timezone.utc),
+        context_chain=chain,
+    )
+    assertion = AssertionRecord(
+        step_id=1,
+        cmd="assert_text",
+        operator="equals",
+        expected="Confirmed",
+        actual="Confirmed",
+        passed=True,
+        locator=locator,
+        page_url="http://127.0.0.1:8000/checkout",
+        context_chain=chain,
+    )
+    log = WorkflowExecutionLog(
+        execution_id="exec_nested_compile",
+        test_name="nested_context_checkout",
+        status="COMPLETE",
+        start_url="http://127.0.0.1:8000/checkout",
+        steps=[step],
+        assertions=[assertion],
+    )
+
+    ir = IRBuilder().build(log)
+    out_dir = tmp_path / "nested_suite"
+    Compiler().render(ir, out_dir)
+    report = Validator().validate(ir, out_dir)
+    assert report.ir_valid and report.syntax_valid and report.imports_valid and report.collected
+
+    page_path = out_dir / "pages" / "checkout_page.py"
+    source = page_path.read_text(encoding="utf-8")
+    tree = ast.parse(source, filename=str(page_path))
+
+    # AST check: has Try/finally calling switch_to.default_content() guarded against cleanup failure
+    try_nodes = [node for node in ast.walk(tree) if isinstance(node, ast.Try) and node.finalbody]
+    assert try_nodes, "Expected finally cleanup block in compiled Page Object"
+    finally_sources = "\n".join(ast.unparse(node) for node in try_nodes)
+    assert "switch_to.default_content()" in finally_sources
+    assert ".shadow_root" in source
+    assert "By.CSS_SELECTOR" in source
+    assert "By.XPATH" not in source
+    # Guardrail #1: shadow -> iframe resolves frame_el from current_root using CSS and resets current_root
+    assert "current_root.find_element(By.CSS_SELECTOR, hop['value'])" in source or (
+        'current_root.find_element(By.CSS_SELECTOR, hop["value"])' in source
+    )
+    assert "self.driver.switch_to.frame(frame_el)" in source
+
+
+def test_compiled_page_and_component_context_runtime_execution_and_cleanup(
+    tmp_path,
+    monkeypatch,
+):
+    from selenium.common.exceptions import NoSuchFrameException
+
+    locator = LocatorMetadata(
+        type="css",
+        value='[data-testid="confirm-btn"]',
+        stability_score="HIGH",
+        rule_tier=1,
+    )
+    nested_chain = [
+        ContextHop(type="iframe", locator="iframe#outer", strategy="css"),
+        ContextHop(type="shadow", locator="custom-shell", strategy="css"),
+        ContextHop(type="iframe", locator="iframe.inner-frame", strategy="css"),
+    ]
+    shadow_iframe_chain = [
+        ContextHop(type="shadow", locator="custom-shell", strategy="css"),
+        ContextHop(type="iframe", locator="iframe.inner-frame", strategy="css"),
+    ]
+    ir = TestWorkflowIR(
+        test_name="context_runtime_cleanup",
+        start_url="http://127.0.0.1:8000/checkout",
+        pages=["CheckoutPage"],
+        components=["PaymentWidget"],
+        steps=[
+            IRStep(
+                step_id=1,
+                action="click",
+                page="CheckoutPage",
+                locator_ref="page_nested",
+                context_chain=nested_chain,
+            ),
+            IRStep(
+                step_id=2,
+                action="click",
+                page="CheckoutPage",
+                locator_ref="page_shadow_iframe",
+                context_chain=shadow_iframe_chain,
+            ),
+        ],
+        assertions=[],
+        locators=[
+            IRLocator(
+                locator_ref="page_nested",
+                page="CheckoutPage",
+                type="css",
+                value='[data-testid="confirm-btn"]',
+                context_chain=nested_chain,
+            ),
+            IRLocator(
+                locator_ref="page_shadow_iframe",
+                page="CheckoutPage",
+                type="css",
+                value='[data-testid="confirm-btn"]',
+                context_chain=shadow_iframe_chain,
+            ),
+            IRLocator(
+                locator_ref="component_nested",
+                page="CheckoutPage",
+                component="PaymentWidget",
+                type="css",
+                value='[data-testid="confirm-btn"]',
+                context_chain=nested_chain,
+            ),
+            IRLocator(
+                locator_ref="component_shadow_iframe",
+                page="CheckoutPage",
+                component="PaymentWidget",
+                type="css",
+                value='[data-testid="confirm-btn"]',
+                context_chain=shadow_iframe_chain,
+            ),
+        ],
+    )
+    out_dir = tmp_path / "compiled_runtime"
+    Compiler().render(ir, out_dir)
+
+    def load_class(file_path, class_name):
+        spec = importlib.util.spec_from_file_location(f"mod_{class_name}", file_path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        monkeypatch.setattr(
+            module,
+            "WebDriverWait",
+            lambda driver, timeout: SeleniumWebDriverWait(
+                driver,
+                timeout,
+                poll_frequency=0.001,
+            ),
+        )
+        return getattr(module, class_name)
+
+    page_cls = load_class(out_dir / "pages" / "checkout_page.py", "CheckoutPage")
+    comp_cls = load_class(out_dir / "components" / "payment_widget.py", "PaymentWidget")
+
+    class FakeElement:
+        def __init__(self, shadow_root=None):
+            self._shadow_root = shadow_root
+            self.clicked = 0
+
+        @property
+        def shadow_root(self):
+            if isinstance(self._shadow_root, Exception):
+                raise self._shadow_root
+            if self._shadow_root is None:
+                raise AttributeError("shadow_root missing")
+            return self._shadow_root
+
+        def is_displayed(self):
+            return True
+
+        def is_enabled(self):
+            return True
+
+        def click(self):
+            self.clicked += 1
+
+    class FakeShadowRoot:
+        def __init__(self, mapping):
+            self.mapping = mapping
+
+        def find_element(self, by, value):
+            res = self.mapping.get(value)
+            if isinstance(res, Exception):
+                raise res
+            if res is None:
+                raise TimeoutException(f"Missing in shadow root: {value}")
+            return res
+
+    class FakeSwitchTo:
+        def __init__(self, driver):
+            self.driver = driver
+            self.calls = []
+            self.fail_on_frame = None
+            self.fail_default = False
+
+        def frame(self, frame_target):
+            self.calls.append(("frame", frame_target))
+            if self.fail_on_frame is not None:
+                err = self.fail_on_frame
+                if callable(err):
+                    err(frame_target)
+                else:
+                    raise err
+            self.driver.in_frame_depth += 1
+
+        def default_content(self):
+            self.calls.append(("default_content",))
+            self.driver.in_frame_depth = 0
+            if self.fail_default:
+                raise RuntimeError("cleanup default_content error")
+
+    class FakeContextDriver:
+        def __init__(self, doc_elements):
+            self.doc_elements = doc_elements
+            self.in_frame_depth = 0
+            self.switch_to = FakeSwitchTo(self)
+
+        def find_element(self, by, value):
+            res = self.doc_elements.get(value)
+            if isinstance(res, Exception):
+                raise res
+            if res is None:
+                raise TimeoutException(f"Missing in doc: {value}")
+            return res
+
+        def execute_script(self, script, element):
+            return None
+
+    for cls, nested_ref, shadow_iframe_ref in [
+        (page_cls, "page_nested", "page_shadow_iframe"),
+        (comp_cls, "component_nested", "component_shadow_iframe"),
+    ]:
+        # 1. Successful runtime execution of shadow -> iframe (_enter_context + cleanup)
+        inner_frame_el = FakeElement()
+        target_el = FakeElement()
+        shadow_root = FakeShadowRoot({"iframe.inner-frame": inner_frame_el})
+        driver = FakeContextDriver({
+            "custom-shell": FakeElement(shadow_root=shadow_root),
+            '[data-testid="confirm-btn"]': target_el,
+        })
+        obj = cls(driver)
+        obj.timeout = 0.02
+        obj.click(shadow_iframe_ref)
+        assert target_el.clicked == 1
+        assert ("frame", inner_frame_el) in driver.switch_to.calls
+        assert driver.switch_to.calls[-1] == ("default_content",)
+
+        # 2a. Failure: unavailable 1st iframe -> default_content() still runs
+        driver_1st = FakeContextDriver({})
+        driver_1st.switch_to.fail_on_frame = NoSuchFrameException("1st iframe missing")
+        obj_1st = cls(driver_1st)
+        obj_1st.timeout = 0.01
+        with pytest.raises(TimeoutException):
+            obj_1st.click(nested_ref)
+        assert ("default_content",) in driver_1st.switch_to.calls
+
+        # 2b. Failure: stale/missing shadow host inside 1st iframe -> default_content() runs
+        driver_stale = FakeContextDriver({
+            "iframe#outer": FakeElement(),
+            "custom-shell": FakeElement(shadow_root=StaleElementReferenceException("stale host")),
+        })
+        obj_stale = cls(driver_stale)
+        obj_stale.timeout = 0.02
+        with pytest.raises(TimeoutException) as stale_exc:
+            obj_stale.click(nested_ref)
+        assert isinstance(stale_exc.value.__cause__, StaleElementReferenceException)
+        assert "stale host" in str(stale_exc.value.__cause__)
+        assert driver_stale.switch_to.calls[-1] == ("default_content",)
+
+        # 2c. Failure: unavailable nested 2nd iframe after shadow -> default_content() runs
+        inner_frame_2 = FakeElement()
+        driver_2nd = FakeContextDriver({
+            "iframe#outer": FakeElement(),
+            "custom-shell": FakeElement(shadow_root=FakeShadowRoot({"iframe.inner-frame": inner_frame_2})),
+        })
+
+        def fail_only_second(target):
+            if target is inner_frame_2:
+                raise NoSuchFrameException("2nd iframe unavailable")
+
+        driver_2nd.switch_to.fail_on_frame = fail_only_second
+        obj_2nd = cls(driver_2nd)
+        obj_2nd.timeout = 0.02
+        with pytest.raises(NoSuchFrameException, match="2nd iframe unavailable"):
+            obj_2nd.click(nested_ref)
+        assert driver_2nd.switch_to.calls[-1] == ("default_content",)
+
+        # 2d. Failure: default_content() raising in finally never masks primary error
+        driver_mask = FakeContextDriver({
+            "iframe#outer": FakeElement(),
+            "custom-shell": FakeElement(shadow_root=FakeShadowRoot({"iframe.inner-frame": RuntimeError("primary shadow traversal boom")})),
+        })
+        driver_mask.switch_to.fail_default = True
+        obj_mask = cls(driver_mask)
+        obj_mask.timeout = 0.02
+        with pytest.raises(RuntimeError, match="primary shadow traversal boom"):
+            obj_mask.click(nested_ref)
+        assert ("default_content",) in driver_mask.switch_to.calls

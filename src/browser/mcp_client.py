@@ -2,16 +2,19 @@ from __future__ import annotations
 
 import json
 import re
+import time
 from pathlib import Path
-from typing import Any, AsyncContextManager, Iterable, Protocol
+from typing import Any, AsyncContextManager, Iterable, Mapping, Protocol
 
 import jsonschema
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
 from config.settings import load_settings
+from src.browser.capability_matrix import BrowserCapabilityMatrix
 from src.browser.locator_engine import LocatorEngine
 from src.browser.snapshot_manager import SnapshotManager
+from src.models.ir import ContextHop
 
 
 class AdapterError(RuntimeError):
@@ -228,6 +231,21 @@ DISCOVERED_TOOL_SCHEMAS = {
         "required": ["type"],
         "additionalProperties": False,
     },
+    "frame": {
+        "type": "object",
+        "properties": {
+            "action": {"type": "string", "enum": ["switch", "default"]},
+            "by": {
+                "type": "string",
+                "enum": ["id", "css", "xpath", "name", "tag", "class"],
+            },
+            "value": {"type": "string"},
+            "index": {"type": "number"},
+            "timeout": {"type": "number"},
+        },
+        "required": ["action"],
+        "additionalProperties": False,
+    },
 }
 
 
@@ -262,6 +280,7 @@ class SeleniumMCPClient:
             set(allowed_domains) if allowed_domains is not None else None
         )
         self.headed = headed
+        self.last_virtualized_discovery: dict[str, Any] = {}
 
     @staticmethod
     def _normalize_dom_text(value: Any) -> Any:
@@ -572,6 +591,418 @@ class SeleniumMCPClient:
             arguments["outputPath"] = output_path
         return await self.call_tool("take_screenshot", arguments)
 
+    async def switch_to_frame(
+        self,
+        by: str,
+        value: str,
+        timeout_ms: int | None = None,
+    ) -> str:
+        arguments: dict[str, Any] = {"action": "switch", "by": by, "value": value}
+        if timeout_ms is not None:
+            arguments["timeout"] = timeout_ms
+        return await self.call_tool("frame", arguments)
+
+    async def switch_to_default_content(self) -> str:
+        if "frame" not in self.tool_schemas:
+            return ""
+        return await self.call_tool("frame", {"action": "default"})
+
+    @staticmethod
+    def _split_iframe_prefix(
+        context_chain: Iterable[ContextHop | Mapping[str, Any]],
+    ) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
+        hops = [
+            hop.model_dump() if isinstance(hop, ContextHop) else dict(hop)
+            for hop in context_chain
+        ]
+        driver_iframes: list[dict[str, str]] = []
+        remaining: list[dict[str, str]] = []
+        seen_shadow = False
+        for hop in hops:
+            if hop["type"] == "shadow":
+                seen_shadow = True
+                remaining.append(hop)
+            elif hop["type"] == "iframe" and not seen_shadow:
+                driver_iframes.append(hop)
+            else:
+                remaining.append(hop)
+        return driver_iframes, remaining
+
+    async def _run_in_context(
+        self,
+        context_chain: Iterable[ContextHop | Mapping[str, Any]],
+        callback: Any,
+    ) -> Any:
+        chain_list = list(context_chain or [])
+        has_iframe = any(
+            (hop.type if isinstance(hop, ContextHop) else hop.get("type")) == "iframe"
+            for hop in chain_list
+        )
+        driver_iframes, remaining_hops = self._split_iframe_prefix(chain_list)
+        try:
+            for hop in driver_iframes:
+                await self.switch_to_frame(hop["strategy"], hop["locator"])
+            return await callback(remaining_hops)
+        finally:
+            if has_iframe:
+                try:
+                    await self.switch_to_default_content()
+                except Exception:
+                    # Guardrail #4: cleanup failure must never mask primary exception
+                    pass
+
+    @staticmethod
+    def _context_resolution_preamble() -> str:
+        return (
+            "function resolveInContext(hops, by, target){"
+            "let currentRoot=document;"
+            "for(const hop of (hops||[])){"
+            "if(hop.type==='shadow'){"
+            "if(hop.strategy!=='css')return {ok:false,error:'Shadow hop requires CSS selector'};"
+            "const hosts=currentRoot.querySelectorAll(hop.locator);"
+            "if(hosts.length!==1)return {ok:false,error:'Shadow host not unique or missing'};"
+            "const host=hosts[0];"
+            "const rect=host.getBoundingClientRect();"
+            "if(!rect.width||!rect.height)return {ok:false,error:'Shadow host is not visible'};"
+            "if(!host.shadowRoot)return {ok:false,error:'Shadow root is closed or inaccessible'};"
+            "currentRoot=host.shadowRoot;"
+            "}else if(hop.type==='iframe'){"
+            "if(hop.strategy!=='css')return {ok:false,error:'Shadow-hosted iframe hop requires CSS selector'};"
+            "const frames=currentRoot.querySelectorAll(hop.locator);"
+            "if(frames.length!==1)return {ok:false,error:'Nested iframe not unique or missing'};"
+            "const f=frames[0];"
+            "let doc=null;try{doc=f.contentDocument||null;}catch(_e){doc=null;}"
+            "if(!doc)return {ok:false,error:'Cross-origin iframe inside Shadow DOM is inaccessible to script traversal'};"
+            "currentRoot=doc;"
+            "}"
+            "}"
+            "let el=null,count=0;"
+            "if(by==='css'){"
+            "const matches=currentRoot.querySelectorAll(target);"
+            "count=matches.length;if(count===1)el=matches[0];"
+            "}else{"
+            "const ownerDoc=currentRoot.nodeType===9?currentRoot:(currentRoot.ownerDocument||document);"
+            "const snap=ownerDoc.evaluate(target,currentRoot,null,XPathResult.ORDERED_NODE_SNAPSHOT_TYPE,null);"
+            "count=snap.snapshotLength;if(count===1)el=snap.snapshotItem(0);"
+            "}"
+            "return {ok:true,el,count,root:currentRoot};"
+            "}"
+        )
+
+    async def revalidate_in_context(
+        self,
+        by: str,
+        value: str,
+        context_chain: Iterable[ContextHop | Mapping[str, Any]],
+    ) -> dict[str, Any]:
+        async def _probe(remaining_hops: list[dict[str, str]]) -> dict[str, Any]:
+            script = (
+                "return (function(hops,by,target){"
+                + self._context_resolution_preamble()
+                + "const r=resolveInContext(hops,by,target);"
+                "if(!r.ok)return {count:0,visible:false,enabled:false,obstructed:false,"
+                "unobstructed:false,context_valid:false,context_error:r.error};"
+                "if(r.count!==1||!r.el)return {count:r.count||0,visible:false,enabled:false,"
+                "obstructed:false,unobstructed:false,context_valid:true};"
+                "const e=r.el;"
+                "const rect=e.getBoundingClientRect();"
+                "const visible=!!rect.width&&!!rect.height&&getComputedStyle(e).visibility!=='hidden';"
+                "const enabled=!e.disabled&&e.getAttribute('aria-disabled')!=='true';"
+                "const norm=v=>String(v||'').replace(/\\s+/g,' ').trim();"
+                "const tag=e.tagName.toLowerCase();"
+                "const role=norm(e.getAttribute('role')).toLowerCase();"
+                "const name=norm(e.getAttribute('aria-label'))||norm(e.textContent).slice(0,200);"
+                "return {count:1,visible,enabled,obstructed:false,unobstructed:true,"
+                "obstruction_reason:'',tag,role,accessible_name:name,"
+                "href:tag==='a'?e.getAttribute('href'):null,context_container:'',"
+                "context_valid:true};"
+                "})(arguments[0],arguments[1],arguments[2]);"
+            )
+            res = await self.execute_script(script, [remaining_hops, by, value])
+            return res if isinstance(res, dict) else {}
+
+        return await self._run_in_context(context_chain, _probe)
+
+    async def click_in_context(
+        self,
+        by: str,
+        value: str,
+        context_chain: Iterable[ContextHop | Mapping[str, Any]],
+    ) -> str:
+        async def _act(remaining_hops: list[dict[str, str]]) -> str:
+            if not remaining_hops:
+                return await self.click(by, value)
+            script = (
+                "return (function(hops,by,target){"
+                + self._context_resolution_preamble()
+                + "const r=resolveInContext(hops,by,target);"
+                "if(!r.ok)return {ok:false,error:r.error};"
+                "if(r.count!==1||!r.el)return {ok:false,error:'Target not unique or missing (count='+r.count+')'};"
+                "r.el.scrollIntoView({block:'center',inline:'center',behavior:'instant'});"
+                "r.el.click();"
+                "return {ok:true,message:'Element clicked in context'};"
+                "})(arguments[0],arguments[1],arguments[2]);"
+            )
+            res = await self.execute_script(script, [remaining_hops, by, value])
+            if not isinstance(res, dict) or not res.get("ok"):
+                raise NoSuchElementAdapterError(
+                    str((res or {}).get("error") or "Context click failed")
+                )
+            return str(res.get("message") or "Element clicked in context")
+
+        return await self._run_in_context(context_chain, _act)
+
+    async def fill_in_context(
+        self,
+        by: str,
+        value: str,
+        text: str,
+        context_chain: Iterable[ContextHop | Mapping[str, Any]],
+    ) -> str:
+        async def _act(remaining_hops: list[dict[str, str]]) -> str:
+            if not remaining_hops:
+                return await self.fill(by, value, text)
+            script = (
+                "return (function(hops,by,target,text){"
+                + self._context_resolution_preamble()
+                + "const r=resolveInContext(hops,by,target);"
+                "if(!r.ok)return {ok:false,error:r.error};"
+                "if(r.count!==1||!r.el)return {ok:false,error:'Target not unique or missing'};"
+                "r.el.value=text;"
+                "r.el.dispatchEvent(new Event('input',{bubbles:true}));"
+                "r.el.dispatchEvent(new Event('change',{bubbles:true}));"
+                "return {ok:true,message:'Text entered in context'};"
+                "})(arguments[0],arguments[1],arguments[2],arguments[3]);"
+            )
+            res = await self.execute_script(script, [remaining_hops, by, value, text])
+            if not isinstance(res, dict) or not res.get("ok"):
+                raise NoSuchElementAdapterError(
+                    str((res or {}).get("error") or "Context fill failed")
+                )
+            return str(res.get("message") or "Text entered in context")
+
+        return await self._run_in_context(context_chain, _act)
+
+    async def select_in_context(
+        self,
+        by: str,
+        value: str,
+        selection: str,
+        context_chain: Iterable[ContextHop | Mapping[str, Any]],
+    ) -> str:
+        async def _act(remaining_hops: list[dict[str, str]]) -> str:
+            script = (
+                "return (function(hops,by,target,selection){"
+                + self._context_resolution_preamble()
+                + "const r=resolveInContext(hops,by,target);"
+                "if(!r.ok)return {ok:false,error:r.error};"
+                "if(r.count!==1||!r.el)return {ok:false,error:'Select target not unique or missing'};"
+                "const e=r.el;"
+                "if(e.tagName.toLowerCase()==='select'){"
+                "const opt=Array.from(e.options).find(o=>o.value===selection||o.textContent.trim()===selection);"
+                "if(!opt)return {ok:false,error:'Option not found'};e.value=opt.value;"
+                "}else{e.value=selection;}"
+                "e.dispatchEvent(new Event('change',{bubbles:true}));"
+                "return {ok:true,message:'Selected in context'};"
+                "})(arguments[0],arguments[1],arguments[2],arguments[3]);"
+            )
+            res = await self.execute_script(script, [remaining_hops, by, value, selection])
+            if not isinstance(res, dict) or not res.get("ok"):
+                raise NoSuchElementAdapterError(
+                    str((res or {}).get("error") or "Context select failed")
+                )
+            return str(res.get("message") or "Selected in context")
+
+        return await self._run_in_context(context_chain, _act)
+
+    async def read_element_in_context(
+        self,
+        cmd: str,
+        by: str,
+        value: str,
+        context_chain: Iterable[ContextHop | Mapping[str, Any]],
+        attribute: str | None = None,
+    ) -> Any:
+        async def _read(remaining_hops: list[dict[str, str]]) -> Any:
+            if not remaining_hops:
+                if cmd == "assert_text":
+                    return await self.get_element_text(by, value)
+                if cmd == "assert_attribute":
+                    return await self.get_element_attribute(by, value, str(attribute or ""))
+            script = (
+                "return (function(hops,cmd,by,target,attr){"
+                + self._context_resolution_preamble()
+                + "const r=resolveInContext(hops,by,target);"
+                "if(!r.ok)return {ok:false,error:r.error};"
+                "if(cmd==='assert_count'){return {ok:true,value:r.count||0};}"
+                "if(r.count!==1||!r.el)return {ok:false,error:'Target missing'};"
+                "const e=r.el;"
+                "if(cmd==='assert_visible')return {ok:true,value:!!(e.getBoundingClientRect().width>0)};"
+                "if(cmd==='assert_text')return {ok:true,value:String(e.textContent||'').replace(/\\s+/g,' ').trim()};"
+                "if(cmd==='assert_attribute')return {ok:true,value:e.getAttribute(attr)};"
+                "if(cmd==='assert_value')return {ok:true,value:e.value};"
+                "return {ok:false,error:'Unsupported assertion cmd'};"
+                "})(arguments[0],arguments[1],arguments[2],arguments[3],arguments[4]);"
+            )
+            res = await self.execute_script(script, [remaining_hops, cmd, by, value, attribute])
+            if not isinstance(res, dict) or not res.get("ok"):
+                raise NoSuchElementAdapterError(
+                    str((res or {}).get("error") or "Context read failed")
+                )
+            return res.get("value")
+
+        return await self._run_in_context(context_chain, _read)
+
+    async def read_accessibility_tree(self) -> tuple[dict[str, Any] | None, str]:
+        if (
+            self._connected
+            and self.session is not None
+            and "accessibility://current" in self.resource_uris
+            and hasattr(self.session, "read_resource")
+        ):
+            try:
+                resource = await self.session.read_resource("accessibility://current")
+                contents = getattr(resource, "contents", None) or []
+                for item in contents:
+                    text = getattr(item, "text", None)
+                    if text:
+                        parsed = json.loads(text)
+                        if isinstance(parsed, dict):
+                            return parsed, "mcp_resource"
+            except Exception:
+                pass
+        return None, "js_fallback"
+
+    async def discover_virtualized_rows(
+        self,
+        container_selector: str,
+        *,
+        max_rendered_rows: int = 100,
+        max_scroll_iterations: int = 5,
+        max_duration_seconds: float = 3.0,
+    ) -> list[dict[str, Any]]:
+        """Bounded incremental visible-row discovery with honest identity mode."""
+        max_rows = max(1, int(max_rendered_rows))
+        max_iters = max(1, int(max_scroll_iterations))
+        deadline = time.monotonic() + max(0.05, float(max_duration_seconds))
+        collected: dict[str, dict[str, Any]] = {}
+        prev_scroll_top: float | None = None
+        stop_reason = "max_scroll_iterations"
+        any_missing_or_mixed_stable_id = False
+
+        for iteration in range(max_iters):
+            if time.monotonic() >= deadline:
+                stop_reason = "max_duration_seconds"
+                break
+            if len(collected) >= max_rows:
+                stop_reason = "max_rendered_rows"
+                break
+            batch = await self.execute_script(
+                "return window.__AI_QA_DOM_DISTILLER__ "
+                "? window.__AI_QA_DOM_DISTILLER__.readVirtualizedRows(arguments[0], arguments[1]) "
+                ": {found:false,rows:[]};",
+                [container_selector, max_rows],
+            )
+            if not isinstance(batch, dict) or not batch.get("found"):
+                stop_reason = "container_not_found"
+                break
+            if (
+                batch.get("identity_reliable") is False
+                or batch.get("identity_mode") == "heuristic_text"
+            ):
+                any_missing_or_mixed_stable_id = True
+            added = 0
+            for raw_row in batch.get("rows") or []:
+                raw_stable = (
+                    raw_row.get("stable_id")
+                    if "stable_id" in raw_row
+                    else raw_row.get("row_index")
+                )
+                stable_id = (
+                    str(raw_stable).strip()
+                    if raw_stable not in (None, "")
+                    else None
+                )
+                norm_text = self._normalize_dom_text(str(raw_row.get("text") or ""))
+                if stable_id is not None:
+                    key = f"stable::{stable_id}::{norm_text}"
+                else:
+                    any_missing_or_mixed_stable_id = True
+                    # Never deduplicate by viewport DOM slot (breaks under node recycling).
+                    key = f"heuristic::{norm_text}"
+                if key not in collected:
+                    row_entry = dict(raw_row)
+                    row_entry["stable_id"] = stable_id
+                    row_entry["identity_mode"] = (
+                        "stable_id" if stable_id is not None else "heuristic_text"
+                    )
+                    row_entry["identity_reliable"] = stable_id is not None
+                    collected[key] = row_entry
+                    added += 1
+                    if len(collected) >= max_rows:
+                        stop_reason = "max_rendered_rows"
+                        break
+            scroll_top = float(batch.get("scroll_top", 0) or 0)
+            scroll_height = float(batch.get("scroll_height", 0) or 0)
+            client_height = float(batch.get("client_height", 0) or 0)
+            if len(collected) >= max_rows:
+                stop_reason = "max_rendered_rows"
+                break
+            if prev_scroll_top is not None and (added == 0 or scroll_top <= prev_scroll_top):
+                stop_reason = "stagnated"
+                break
+            if scroll_top + client_height >= scroll_height:
+                stop_reason = "bottom_reached"
+                break
+            if iteration + 1 >= max_iters:
+                stop_reason = "max_scroll_iterations"
+                break
+            if time.monotonic() >= deadline:
+                stop_reason = "max_duration_seconds"
+                break
+            prev_scroll_top = scroll_top
+            step = max(50, int(client_height * 0.8))
+            await self.execute_script(
+                "const c=document.querySelector(arguments[0]);if(c){c.scrollTop+=arguments[1];}",
+                [container_selector, step],
+            )
+
+        identity_reliable = (
+            bool(collected)
+            and not any_missing_or_mixed_stable_id
+            and all(entry.get("stable_id") is not None for entry in collected.values())
+        )
+        identity_mode = "stable_id" if identity_reliable else "heuristic_text"
+        reliability_warning = (
+            None
+            if identity_reliable
+            else (
+                "Stable row identifiers missing or mixed; heuristic normalized-text "
+                "fingerprinting is unreliable for identical rows under DOM recycling "
+                "and unsupported for nested/in-frame/in-shadow scroll containers."
+            )
+        )
+        rows_out = list(collected.values())
+        if not identity_reliable:
+            for row_entry in rows_out:
+                row_entry["identity_mode"] = "heuristic_text"
+                row_entry["identity_reliable"] = False
+                row_entry["reliability_warning"] = reliability_warning
+
+        self.last_virtualized_discovery = {
+            "container_selector": container_selector,
+            "row_count": len(rows_out),
+            "stop_reason": stop_reason,
+            "identity_mode": identity_mode,
+            "identity_reliable": identity_reliable,
+            "scope_limitation": (
+                "Top-level document only; identical rows under DOM recycling and "
+                "nested/in-frame/in-shadow scroll containers are unsupported or unreliable."
+            ),
+            "reliability_warning": reliability_warning,
+        }
+        return rows_out
+
     async def extract_dom_snapshot(
         self,
     ) -> tuple[str, dict[str, Any], dict[str, Any]]:
@@ -596,6 +1027,66 @@ class SeleniumMCPClient:
         elements = payload.get("elements")
         if not isinstance(elements, list):
             raise AdapterError("DOM distiller result has no elements array")
+        closed_shadow_hosts = list(payload.get("closed_shadow_hosts") or [])
+        cross_origin_iframes = list(payload.get("cross_origin_iframes") or [])
+        virtualized_containers = list(payload.get("virtualized_containers") or [])
+
+        # Driver-level cross-origin iframe inspection (guarded finally default_content)
+        if cross_origin_iframes and "frame" in self.tool_schemas:
+            for frame_info in cross_origin_iframes[:5]:
+                if frame_info.get("inside_shadow"):
+                    continue
+                frame_chain = list(frame_info.get("context_chain") or [])
+                if not frame_chain:
+                    continue
+                switched = False
+                try:
+                    for hop in frame_chain:
+                        await self.switch_to_frame(hop["strategy"], hop["locator"])
+                        switched = True
+                    frame_payload = await self.execute_script(script)
+                    if isinstance(frame_payload, dict) and isinstance(frame_payload.get("elements"), list):
+                        for frame_el in frame_payload["elements"]:
+                            if not isinstance(frame_el, dict):
+                                continue
+                            merged_chain = [*frame_chain, *(frame_el.get("context_chain") or [])]
+                            frame_el["context_chain"] = merged_chain
+                            frame_el["in_iframe"] = True
+                            frame_el["id"] = len(elements)
+                            elements.append(frame_el)
+                except Exception:
+                    pass
+                finally:
+                    if switched:
+                        try:
+                            await self.switch_to_default_content()
+                        except Exception:
+                            pass
+
+        a11y_tree, accessibility_source = await self.read_accessibility_tree()
+        if isinstance(a11y_tree, dict) and isinstance(a11y_tree.get("nodes"), list):
+            a11y_by_name = {
+                (
+                    str(node.get("role") or "").lower(),
+                    self._normalize_dom_text(node.get("name") or "").lower(),
+                ): node
+                for node in a11y_tree["nodes"]
+                if isinstance(node, dict) and node.get("name")
+            }
+            for element in elements:
+                if not isinstance(element, dict):
+                    continue
+                key = (
+                    str(element.get("role") or "").lower(),
+                    self._normalize_dom_text(element.get("accessible_name") or "").lower(),
+                )
+                matched = a11y_by_name.get(key)
+                if matched:
+                    if matched.get("expanded") is not None:
+                        element["expanded"] = bool(matched["expanded"])
+                    if matched.get("selected") is not None:
+                        element["selected"] = bool(matched["selected"])
+
         for element in elements:
             if not isinstance(element, dict):
                 continue
@@ -603,15 +1094,32 @@ class SeleniumMCPClient:
                 if field in element:
                     element[field] = self._normalize_dom_text(element[field])
 
+        current_url = await self.get_current_url()
         snapshot_id = self.snapshot_manager.create_snapshot(
             elements,
             mutation_version=int(payload.get("mutation_version", 0)),
-            current_url=await self.get_current_url(),
+            current_url=current_url,
+            closed_shadow_hosts=closed_shadow_hosts,
+            cross_origin_iframes=cross_origin_iframes,
+            virtualized_containers=virtualized_containers,
+            accessibility_source=accessibility_source,
         )
+        capability_matrix = {
+            name: entry.model_dump()
+            for name, entry in BrowserCapabilityMatrix.evaluate(
+                accessibility_source=accessibility_source,
+                closed_shadow_detected=bool(closed_shadow_hosts),
+            ).items()
+        }
         result_payload = {
             "snapshot_id": snapshot_id,
             "mutation_version": int(payload.get("mutation_version", 0)),
             "elements": elements,
+            "closed_shadow_hosts": closed_shadow_hosts,
+            "cross_origin_iframes": cross_origin_iframes,
+            "virtualized_containers": virtualized_containers,
+            "accessibility_source": accessibility_source,
+            "capability_matrix": capability_matrix,
         }
         return snapshot_id, result_payload, {
             "prompt": self.snapshot_manager.format_llm_payload(

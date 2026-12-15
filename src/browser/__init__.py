@@ -1,3 +1,8 @@
+from .capability_matrix import (
+    BrowserCapabilityMatrix,
+    CapabilityEntry,
+    CapabilityStatus,
+)
 from .locator_engine import (
     DuplicateLocatorError,
     DynamicIdRejectedError,
@@ -27,6 +32,9 @@ from .mcp_client import (
 )
 
 __all__ = [
+    "BrowserCapabilityMatrix",
+    "CapabilityEntry",
+    "CapabilityStatus",
     "DuplicateLocatorError",
     "DynamicIdRejectedError",
     "LocatorEngine",

@@ -1,7 +1,9 @@
 from datetime import datetime
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+from src.models.ir import ContextHop, validate_context_chain_locators
 
 
 class LocatorMetadata(BaseModel):
@@ -34,6 +36,12 @@ class VerifiedActionStep(BaseModel):
         "CONFIRMED_NOT_EXECUTED",
         "UNKNOWN",
     ] | None = None
+    context_chain: list[ContextHop] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def validate_context_chain(self) -> "VerifiedActionStep":
+        validate_context_chain_locators(self.context_chain, self.locator.type)
+        return self
 
 
 class AssertionRecord(BaseModel):
@@ -57,6 +65,13 @@ class AssertionRecord(BaseModel):
     page_url: str | None = None
     attribute: str | None = None
     error_reason: str | None = None
+    context_chain: list[ContextHop] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def validate_context_chain(self) -> "AssertionRecord":
+        target_type = self.locator.type if self.locator is not None else None
+        validate_context_chain_locators(self.context_chain, target_type)
+        return self
 
 
 class ModelTransitionRecord(BaseModel):

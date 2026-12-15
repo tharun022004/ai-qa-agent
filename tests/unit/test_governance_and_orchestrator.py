@@ -2814,3 +2814,106 @@ async def test_six_step_human_approval_gate_approve_reject_and_tamper_checks(tmp
     assert res_ok.approvals[0].action_hash == seen_requests[0]["action_hash"]
     assert res_ok.approvals[0].approver_id == "qa.lead@example.com"
     assert res_ok.approvals[0].decision == "approved"
+
+
+@pytest.mark.asyncio
+async def test_orchestrator_executes_and_logs_nested_context_hop_preserving_target_identity(
+    tmp_path,
+):
+    from src.models.ir import ContextHop
+
+    class ContextBrowser(MockOrchestratorBrowser):
+        def __init__(self):
+            super().__init__()
+            self.context_clicks = []
+            self.context_reads = []
+
+        async def revalidate_in_context(self, by, value, context_chain):
+            assert by == "css"
+            assert value == '[data-testid="inner-save"]'
+            assert len(context_chain) == 2
+            return {
+                "count": 1,
+                "visible": True,
+                "enabled": True,
+                "obstructed": False,
+                "unobstructed": True,
+                "tag": "button",
+                "role": "button",
+                "accessible_name": "Apply Filter",
+                "context_container": "",
+                "context_valid": True,
+            }
+
+        async def click_in_context(self, by, value, context_chain):
+            self.context_clicks.append((by, value, list(context_chain)))
+            return "Element clicked in context"
+
+        async def read_element_in_context(self, cmd, by, value, context_chain, attribute=None):
+            self.context_reads.append((cmd, by, value, list(context_chain)))
+            return "Apply Filter"
+
+        async def extract_dom_snapshot(self):
+            elements = [{
+                "_locator": LocatorMetadata(
+                    type="css",
+                    value='[data-testid="inner-save"]',
+                    stability_score="HIGH",
+                    rule_tier=1,
+                ),
+                "tag": "button",
+                "role": "button",
+                "accessible_name": "Apply Filter",
+                "visible_label": "Apply Filter",
+                "context_chain": [
+                    {"type": "iframe", "locator": "iframe#panel", "strategy": "css"},
+                    {"type": "shadow", "locator": "filter-card", "strategy": "css"},
+                ],
+                "match_count": 1,
+            }]
+            sid = self.snapshot_manager.create_snapshot(
+                elements, mutation_version=self.mutation_version, current_url=self.current_url,
+            )
+            return sid, {"snapshot_id": sid, "elements": elements}, {"prompt": ""}
+
+    browser = ContextBrowser()
+    snapshots = SnapshotManager()
+    browser.snapshot_manager = snapshots
+    llm = SnapshotPlanLLMClient([
+        {
+            "proposed_status": "PROPOSE_DONE",
+            "actions": [{"cmd": "click", "id": 0}],
+            "assertions": [{
+                "cmd": "assert_text",
+                "id": 0,
+                "operator": "equals",
+                "expected": "Apply Filter",
+            }],
+        }
+    ])
+    orchestrator = make_test_orchestrator(
+        browser,
+        snapshots,
+        ActionLogger("exec_context_hop", "context hop", tmp_path / "context_log.json"),
+        llm,
+    )
+    workflow = WorkflowInput(
+        test_name="context hop",
+        start_url="https://staging.example.com/catalog",
+        steps=["Apply filter inside iframe and shadow DOM"],
+        expected_assertions=["Button label is Apply Filter"],
+    )
+
+    result = await orchestrator.run(workflow)
+
+    assert result.status == "COMPLETE"
+    assert "[in-shadow,in-iframe]" in llm.prompts[0]
+    assert len(browser.context_clicks) == 1
+    assert browser.context_clicks[0][:2] == ("css", '[data-testid="inner-save"]')
+    assert result.steps[0].locator.type == "css"
+    assert result.steps[0].locator.value == '[data-testid="inner-save"]'
+    assert result.steps[0].context_chain == [
+        ContextHop(type="iframe", locator="iframe#panel", strategy="css"),
+        ContextHop(type="shadow", locator="filter-card", strategy="css"),
+    ]
+    assert result.assertions[0].context_chain == result.steps[0].context_chain

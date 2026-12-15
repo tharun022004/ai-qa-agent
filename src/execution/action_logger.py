@@ -56,6 +56,7 @@ class ActionLogger:
         value_ref: str | None = None,
         value: str | None = None,
         reconciliation_outcome: str | None = None,
+        context_chain: list[Any] | None = None,
     ) -> VerifiedActionStep:
         step = VerifiedActionStep(
             step_id=step_id,
@@ -72,6 +73,7 @@ class ActionLogger:
             value_ref=value_ref,
             value=self.redactor.redact(value) if value is not None else None,
             reconciliation_outcome=reconciliation_outcome,
+            context_chain=list(context_chain or []),
         )
         self.steps.append(step)
         return step
@@ -93,6 +95,7 @@ class ActionLogger:
                 if assertion.get("error_reason")
                 else None
             ),
+            context_chain=list(assertion.get("context_chain") or []),
         )
         self.assertions.append(record)
         return record

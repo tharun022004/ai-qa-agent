@@ -345,6 +345,29 @@ class Orchestrator:
             snapshot_id,
             element_id,
         )
+        context_chain = metadata.get("context_chain") or []
+        if context_chain and hasattr(self.browser, "revalidate_in_context"):
+            self.locator_engine.validate_context_chain(context_chain, locator)
+            live = await self.browser.revalidate_in_context(
+                locator.type,
+                locator.value,
+                context_chain,
+            )
+            self.locator_engine.revalidate(
+                locator,
+                live,
+                expected_semantics=metadata,
+                context_chain=context_chain,
+            )
+            if validate_navigation:
+                current_url = await self.browser.get_current_url()
+                self.policy_engine.validate_domain(current_url)
+                metadata["current_url"] = current_url
+                if live.get("tag") == "a":
+                    href = live.get("href")
+                    metadata["href"] = href
+                    self.policy_engine.validate_link_destination(current_url, href)
+            return locator
         result = await self.browser.execute_script(
             "return (function(){"
             f"const e=document.evaluate({locator.value!r},document,null,"
@@ -447,6 +470,7 @@ class Orchestrator:
         error: LocatorValidationError,
         action: str | None = None,
         assertion: dict[str, Any] | None = None,
+        context_chain: list[Any] | None = None,
     ) -> None:
         page_url = self.snapshot_manager.get_snapshot(snapshot_id).get("current_url", "")
         error_reason = str(error)
@@ -461,6 +485,7 @@ class Orchestrator:
                 verification_status="not_checked",
                 error_category=type(error).__name__,
                 error_reason=error_reason,
+                context_chain=context_chain,
             )
         elif assertion is not None:
             self._assertion_count += 1
@@ -476,6 +501,7 @@ class Orchestrator:
                 "attribute": assertion.get("attribute"),
                 "page_url": page_url,
                 "error_reason": error_reason,
+                "context_chain": context_chain or [],
             })
         self._unresolved_errors = True
         self._need_human = True
@@ -491,6 +517,7 @@ class Orchestrator:
         cmd = assertion_dict["cmd"]
         locator_value = None
         assertion_locator = None
+        assertion_context_chain: list[Any] = []
         planned_element_id = assertion_dict.get("id")
         active_snapshot_id, refreshed = await self._refresh_if_mutated(
             active_snapshot_id,
@@ -515,10 +542,16 @@ class Orchestrator:
                 active_snapshot_id,
                 element_id,
             )
+            assertion_metadata = self.snapshot_manager.get_element_metadata(
+                active_snapshot_id,
+                element_id,
+            )
+            assertion_context_chain = list(assertion_metadata.get("context_chain") or [])
             try:
                 assertion_locator = await self._pre_action_revalidate(
                     active_snapshot_id,
                     element_id,
+                    expected_metadata=assertion_metadata,
                 )
             except LocatorValidationError as exc:
                 await self._record_pre_action_validation_failure(
@@ -527,6 +560,7 @@ class Orchestrator:
                     assertion_locator,
                     exc,
                     assertion=assertion_dict,
+                    context_chain=assertion_context_chain,
                 )
                 return active_snapshot_id, None, True
             locator_value = assertion_locator.value
@@ -536,10 +570,11 @@ class Orchestrator:
             "step_id": step_id,
             "cmd": cmd,
             "locator": locator_value,
-            "by": "xpath",
+            "by": assertion_locator.type if assertion_locator is not None else "xpath",
             "attribute": assertion_dict.get("attribute"),
             "operator": operator,
             "expected": expected,
+            "context_chain": assertion_context_chain,
         }
         result = await self.verifier.verify_assertion(assertion_record)
         self._assertion_count += 1
@@ -553,6 +588,7 @@ class Orchestrator:
             "locator": assertion_locator,
             "attribute": assertion_dict.get("attribute"),
             "page_url": await self.browser.get_current_url(),
+            "context_chain": assertion_context_chain,
         })
         await self._emit_progress(
             "assertion",
@@ -920,6 +956,7 @@ class Orchestrator:
                                 locator,
                                 exc,
                                 action=action_dict["cmd"],
+                                context_chain=list((metadata or {}).get("context_chain") or []),
                             )
                             self.history_manager.record_action(
                                 turn=turn + 1,
@@ -1137,23 +1174,39 @@ class Orchestrator:
                         try:
                             action_page_url = await self.browser.get_current_url()
                             cmd = action_dict["cmd"]
+                            context_chain = list((metadata or {}).get("context_chain") or [])
                             if cmd == "click":
                                 dispatch_state = "dispatched_outcome_unknown"
-                                interaction_result = await self.browser.click(
-                                    "xpath",
-                                    locator.value,
-                                )
+                                if context_chain and hasattr(self.browser, "click_in_context"):
+                                    interaction_result = await self.browser.click_in_context(
+                                        locator.type,
+                                        locator.value,
+                                        context_chain,
+                                    )
+                                else:
+                                    interaction_result = await self.browser.click(
+                                        locator.type,
+                                        locator.value,
+                                    )
                             elif cmd == "fill":
                                 secret = self.policy_engine.resolve_secret(
                                     action_dict["value_ref"]
                                 )
                                 expected_non_secret_value = secret
                                 dispatch_state = "dispatched_outcome_unknown"
-                                interaction_result = await self.browser.fill(
-                                    "xpath",
-                                    locator.value,
-                                    secret,
-                                )
+                                if context_chain and hasattr(self.browser, "fill_in_context"):
+                                    interaction_result = await self.browser.fill_in_context(
+                                        locator.type,
+                                        locator.value,
+                                        secret,
+                                        context_chain,
+                                    )
+                                else:
+                                    interaction_result = await self.browser.fill(
+                                        locator.type,
+                                        locator.value,
+                                        secret,
+                                    )
                             elif cmd == "select":
                                 if action_dict.get("value_ref"):
                                     value = self.policy_engine.resolve_secret(
@@ -1163,19 +1216,27 @@ class Orchestrator:
                                     value = action_dict["value"]
                                 expected_non_secret_value = value
                                 dispatch_state = "dispatched_outcome_unknown"
-                                interaction_result = await self.browser.execute_script(
-                                    "return (function(xpath,value){"
-                                    "const e=document.evaluate(xpath,document,null,"
-                                    "XPathResult.FIRST_ORDERED_NODE_TYPE,null).singleNodeValue;"
-                                    "if(!e)return false;"
-                                    "if(e.tagName.toLowerCase()==='select'){"
-                                    "const option=Array.from(e.options).find(o=>o.value===value||o.textContent.trim()===value);"
-                                    "if(!option)return false;e.value=option.value;"
-                                    "}else{e.value=value;}"
-                                    "e.dispatchEvent(new Event('change',{bubbles:true}));return true;"
-                                    "})(arguments[0],arguments[1]);",
-                                    [locator.value, value],
-                                )
+                                if context_chain and hasattr(self.browser, "select_in_context"):
+                                    interaction_result = await self.browser.select_in_context(
+                                        locator.type,
+                                        locator.value,
+                                        value,
+                                        context_chain,
+                                    )
+                                else:
+                                    interaction_result = await self.browser.execute_script(
+                                        "return (function(xpath,value){"
+                                        "const e=document.evaluate(xpath,document,null,"
+                                        "XPathResult.FIRST_ORDERED_NODE_TYPE,null).singleNodeValue;"
+                                        "if(!e)return false;"
+                                        "if(e.tagName.toLowerCase()==='select'){"
+                                        "const option=Array.from(e.options).find(o=>o.value===value||o.textContent.trim()===value);"
+                                        "if(!option)return false;e.value=option.value;"
+                                        "}else{e.value=value;}"
+                                        "e.dispatchEvent(new Event('change',{bubbles:true}));return true;"
+                                        "})(arguments[0],arguments[1]);",
+                                        [locator.value, value],
+                                    )
                             else:
                                 interaction_result = "Assertion handled separately"
                             if cmd in {"click", "fill", "select"}:
@@ -1224,6 +1285,7 @@ class Orchestrator:
                                         if action_dict["cmd"] == "select"
                                         else None
                                     ),
+                                    context_chain=list((metadata or {}).get("context_chain") or []),
                                 )
                             self.history_manager.record_action(
                                 turn=turn + 1,
@@ -1314,6 +1376,7 @@ class Orchestrator:
                                                 else None
                                             ),
                                             reconciliation_outcome="CONFIRMED_COMPLETED",
+                                            context_chain=list((metadata or {}).get("context_chain") or []),
                                         )
                                     self.history_manager.record_action(
                                         turn=turn + 1,
@@ -1430,6 +1493,7 @@ class Orchestrator:
                                     error_category=category.value,
                                     error_reason=error_reason,
                                     reconciliation_outcome=reconciliation_outcome,
+                                    context_chain=list((metadata or {}).get("context_chain") or []),
                                 )
                             self.history_manager.record_action(
                                 turn=turn + 1,

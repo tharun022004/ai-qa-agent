@@ -8,7 +8,9 @@ from .action_log import (
     WorkflowExecutionLog,
 )
 from .ir import (
+    ContextHop,
     IRAssertion,
+    IRLocator,
     IRStep,
     TestWorkflowIR,
 )
@@ -24,7 +26,9 @@ __all__ = [
     "TokenTelemetry",
     "VerifiedActionStep",
     "WorkflowExecutionLog",
+    "ContextHop",
     "IRAssertion",
+    "IRLocator",
     "IRStep",
     "TestWorkflowIR",
     "LLMResponse",

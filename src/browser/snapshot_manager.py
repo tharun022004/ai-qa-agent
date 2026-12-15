@@ -7,6 +7,7 @@ from typing import Any
 from urllib.parse import quote, urlsplit, urlunsplit
 
 from src.models.action_log import LocatorMetadata
+from src.models.ir import ContextHop, validate_context_chain_locators
 
 DEFAULT_LLM_ELEMENT_ROWS = 90
 RETRY_LLM_ELEMENT_ROWS = 150
@@ -50,27 +51,51 @@ class SnapshotManager:
         elements: Iterable[Mapping[str, Any]],
         mutation_version: int = 0,
         current_url: str = "",
+        *,
+        closed_shadow_hosts: Iterable[Mapping[str, Any]] | None = None,
+        cross_origin_iframes: Iterable[Mapping[str, Any]] | None = None,
+        virtualized_containers: Iterable[Mapping[str, Any]] | None = None,
+        accessibility_source: str = "js_fallback",
     ) -> str:
         self._counter += 1
         snapshot_id = f"page_{self._counter:03d}"
         mapping: dict[int, dict[str, Any]] = {}
 
         for element_id, element in enumerate(elements):
+            raw_chain = element.get("context_chain") or []
+            context_chain = [
+                hop if isinstance(hop, ContextHop) else ContextHop.model_validate(hop)
+                for hop in raw_chain
+            ]
             metadata = element.get("_locator")
             if isinstance(metadata, LocatorMetadata):
                 locator = metadata
             elif metadata is not None:
                 locator = LocatorMetadata.model_validate(metadata)
             else:
+                locator_type = str(element.get("locator_type") or "xpath").lower()
+                if locator_type not in {"xpath", "css", "id", "name"}:
+                    locator_type = "xpath"
                 locator = LocatorMetadata(
-                    type="xpath",
+                    type=locator_type,
                     value=str(element.get("locator") or element.get("value") or "//*"),
                     stability_score=str(element.get("stability_score") or "LOW"),
                     rule_tier=int(element.get("rule_tier") or 8),
                 )
+            validate_context_chain_locators(context_chain, locator.type)
+
+            in_shadow = bool(
+                element.get("in_shadow")
+                or any(hop.type == "shadow" for hop in context_chain)
+            )
+            in_iframe = bool(
+                element.get("in_iframe")
+                or any(hop.type == "iframe" for hop in context_chain)
+            )
 
             mapping[element_id] = {
                 "locator": locator,
+                "context_chain": [hop.model_dump() for hop in context_chain],
                 "tag": str(element.get("tag", "")).lower(),
                 "type": str(element.get("type", "") or "").lower(),
                 "label": re.sub(r"\s+", " ", str(
@@ -101,10 +126,17 @@ class SnapshotManager:
                 "href": element.get("href"),
                 "checked": bool(element.get("checked", False)),
                 "selected": bool(element.get("selected", False)),
-                "expanded": bool(element.get("expanded", False)),
+                "expanded": bool(
+                    element.get("expanded", False)
+                    or str(element.get("aria_expanded") or "").lower() == "true"
+                ),
                 "in_modal": bool(element.get("in_modal", False)),
                 "required": bool(element.get("required", False)),
                 "disabled": bool(element.get("disabled", False)),
+                "in_shadow": in_shadow,
+                "in_iframe": in_iframe,
+                "aria_controls": element.get("aria_controls"),
+                "aria_activedescendant": element.get("aria_activedescendant"),
             }
 
         self._snapshots[snapshot_id] = {
@@ -114,6 +146,10 @@ class SnapshotManager:
             "invalidated_reason": None,
             "current_url": current_url,
             "has_active_modal": any(record["in_modal"] for record in mapping.values()),
+            "closed_shadow_hosts": [dict(item) for item in (closed_shadow_hosts or [])],
+            "cross_origin_iframes": [dict(item) for item in (cross_origin_iframes or [])],
+            "virtualized_containers": [dict(item) for item in (virtualized_containers or [])],
+            "accessibility_source": accessibility_source,
         }
         return snapshot_id
 
@@ -168,11 +204,27 @@ class SnapshotManager:
         else:
             locator_value = None
 
+        original_chain = tuple(
+            (hop.get("type"), hop.get("strategy"), hop.get("locator"))
+            if isinstance(hop, Mapping)
+            else (hop.type, hop.strategy, hop.locator)
+            for hop in (original_metadata.get("context_chain") or [])
+        )
+
+        def record_chain(record: Mapping[str, Any]) -> tuple[tuple[Any, Any, Any], ...]:
+            return tuple(
+                (hop.get("type"), hop.get("strategy"), hop.get("locator"))
+                if isinstance(hop, Mapping)
+                else (hop.type, hop.strategy, hop.locator)
+                for hop in (record.get("context_chain") or [])
+            )
+
         if locator_value is not None:
             locator_matches = [
                 element_id
                 for element_id, record in mapping.items()
                 if record["locator"].value == locator_value
+                and record_chain(record) == original_chain
             ]
             if len(locator_matches) == 1:
                 return locator_matches[0]
@@ -193,6 +245,7 @@ class SnapshotManager:
             for element_id, record in mapping.items()
             if tuple(str(record.get(field, "")).strip() for field in identity_fields)
             == original_identity
+            and record_chain(record) == original_chain
         ]
         if len(identity_matches) == 1:
             return identity_matches[0]
@@ -270,6 +323,8 @@ class SnapshotManager:
             ("in_modal", "in-modal"),
             ("required", "required"),
             ("disabled", "disabled"),
+            ("in_shadow", "in-shadow"),
+            ("in_iframe", "in-iframe"),
         )
         return [label for key, label in flag_map if record.get(key)]
 
@@ -311,7 +366,7 @@ class SnapshotManager:
             for record in snapshot["mapping"].values()
         )
         entries: list[dict[str, Any]] = []
-        seen_elements: set[tuple[str, str, str, str, str, bool]] = set()
+        seen_elements: set[tuple[str, str, str, str, str, bool, str]] = set()
         goal_terms = set(re.findall(r"[a-z0-9]+", goal.lower()))
         goal_terms.update({
             "searching": "search",
@@ -343,6 +398,7 @@ class SnapshotManager:
                 record["item_context"],
                 record["landmark"],
                 bool(record.get("in_modal")),
+                str(record.get("context_chain") or []),
             )
             if identity in seen_elements:
                 continue
