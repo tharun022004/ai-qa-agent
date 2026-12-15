@@ -12,6 +12,12 @@ def driver():
     options.add_argument("--no-sandbox")
     options.add_argument("--disable-dev-shm-usage")
     options.add_argument("--window-size=1440,900")
+    host_resolver_rules = os.getenv("AI_QA_HOST_RESOLVER_RULES", "").strip()
+    if host_resolver_rules:
+        options.add_argument(f"--host-resolver-rules={host_resolver_rules}")
+    proxy_pac_url = os.getenv("AI_QA_PROXY_PAC_URL", "").strip()
+    if proxy_pac_url:
+        options.add_argument(f"--proxy-pac-url={proxy_pac_url}")
     if not headless:
         options.add_argument("--window-position=40,40")
     browser = webdriver.Chrome(options=options)

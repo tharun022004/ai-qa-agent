@@ -7,6 +7,7 @@ from typing import Any, Iterable, Mapping
 
 from src.execution.policy_engine import SecretRedactor
 from src.models.action_log import (
+    ApprovalRecord,
     AssertionRecord,
     LocatorMetadata,
     ModelTransitionRecord,
@@ -35,6 +36,7 @@ class ActionLogger:
         self.assertions: list[AssertionRecord] = []
         self.token_telemetry = TokenTelemetry()
         self.model_transitions: list[ModelTransitionRecord] = []
+        self.approvals: list[ApprovalRecord] = []
 
     def set_start_url(self, start_url: str) -> None:
         self.start_url = self.redactor.redact(start_url)
@@ -121,6 +123,20 @@ class ActionLogger:
         self.model_transitions.append(record)
         return record
 
+    def record_approval(self, record: ApprovalRecord) -> ApprovalRecord:
+        sanitized = ApprovalRecord(
+            run_id=record.run_id,
+            action_hash=record.action_hash,
+            approver_id=str(self.redactor.redact(record.approver_id)),
+            timestamp=record.timestamp,
+            decision=record.decision,
+            operation=str(self.redactor.redact(record.operation)),
+            risk_tier=record.risk_tier,
+            target_label=str(self.redactor.redact(record.target_label)),
+        )
+        self.approvals.append(sanitized)
+        return sanitized
+
     def build_log(
         self,
         status: str = "RUNNING",
@@ -134,6 +150,7 @@ class ActionLogger:
             assertions=self.assertions,
             token_telemetry=self.token_telemetry,
             model_transitions=self.model_transitions,
+            approvals=self.approvals,
             workflow_id=self.workflow_id,
         )
 

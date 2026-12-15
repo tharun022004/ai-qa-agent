@@ -1,4 +1,5 @@
 from .action_log import (
+    ApprovalRecord,
     AssertionRecord,
     LocatorMetadata,
     ModelTransitionRecord,
@@ -12,9 +13,11 @@ from .ir import (
     TestWorkflowIR,
 )
 from .llm_contract import LLMResponse
-from .workflow import WorkflowInput
+from .workflow import AllowedMutation, WorkflowInput
 
 __all__ = [
+    "AllowedMutation",
+    "ApprovalRecord",
     "AssertionRecord",
     "LocatorMetadata",
     "ModelTransitionRecord",

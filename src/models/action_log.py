@@ -71,6 +71,19 @@ class ModelTransitionRecord(BaseModel):
     timestamp: datetime
 
 
+class ApprovalRecord(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    run_id: str = Field(min_length=1)
+    action_hash: str = Field(min_length=1)
+    approver_id: str = Field(min_length=1)
+    timestamp: datetime
+    decision: Literal["approved", "rejected"]
+    operation: str = ""
+    risk_tier: str = ""
+    target_label: str = ""
+
+
 class TokenTelemetry(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -91,4 +104,5 @@ class WorkflowExecutionLog(BaseModel):
     assertions: list[AssertionRecord] = Field(default_factory=list)
     token_telemetry: TokenTelemetry = Field(default_factory=TokenTelemetry)
     model_transitions: list[ModelTransitionRecord] = Field(default_factory=list)
+    approvals: list[ApprovalRecord] = Field(default_factory=list)
     workflow_id: str | None = None

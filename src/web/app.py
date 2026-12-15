@@ -14,6 +14,7 @@ from fastapi.responses import (
 from fastapi.staticfiles import StaticFiles
 
 from src.web.schemas import (
+    ApprovalDecisionRequest,
     ReplayAccepted,
     ReplayRequest,
     RunAccepted,
@@ -147,6 +148,19 @@ async def download_suite(run_id: str) -> StreamingResponse:
             "Content-Length": str(len(content)),
         },
     )
+
+
+@app.get("/api/runs/{run_id}/approval")
+async def get_pending_approval(run_id: str) -> dict[str, Any]:
+    return service.get_pending_approval(run_id)
+
+
+@app.post("/api/runs/{run_id}/approval")
+async def submit_approval(
+    run_id: str,
+    request: ApprovalDecisionRequest,
+) -> dict[str, Any]:
+    return service.submit_approval(run_id, request)
 
 
 @app.post(

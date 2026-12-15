@@ -25,7 +25,12 @@ from src.browser.mcp_client import SeleniumMCPClient
 from src.browser.snapshot_manager import SnapshotManager
 from src.compiler.compiler import Compiler
 from src.compiler.ir_builder import IRBuilder, _page_name
-from src.compiler.validator import Validator
+from src.compiler.validator import (
+    ContainerIsolationError,
+    ContainerReplayRunner,
+    Validator,
+    build_egress_rules,
+)
 from src.execution.action_logger import ActionLogger
 from src.execution.completion_gate import CompletionGate
 from src.execution.policy_engine import (
@@ -39,7 +44,11 @@ from src.models.action_log import TokenTelemetry, WorkflowExecutionLog
 from src.models.workflow import WorkflowInput
 from src.orchestration.llm_client import OpenAICompatibleLLMClient
 from src.orchestration.orchestrator import Orchestrator
-from src.web.schemas import ReplayRequest, RunCreateRequest
+from src.web.schemas import (
+    ApprovalDecisionRequest,
+    ReplayRequest,
+    RunCreateRequest,
+)
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -106,6 +115,8 @@ class RunRecord:
     event_sequence: int = 0
     discovery_task: asyncio.Task[Any] | None = field(default=None, repr=False)
     replay_task: asyncio.Task[Any] | None = field(default=None, repr=False)
+    pending_approval: dict[str, Any] | None = field(default=None, repr=False)
+    approval_future: asyncio.Future[dict[str, Any]] | None = field(default=None, repr=False)
 
 
 class WorkbenchService:
@@ -114,6 +125,8 @@ class WorkbenchService:
         project_root: Path | None = None,
         discovery_executor: Callable[[RunRecord], Any] | None = None,
         subprocess_factory: Callable[..., Any] | None = None,
+        container_runner: ContainerReplayRunner | None = None,
+        approval_timeout_seconds: float = 300.0,
     ) -> None:
         self.project_root = (project_root or PROJECT_ROOT).resolve()
         self.output_root = self.project_root / "output" / "web_runs"
@@ -122,6 +135,8 @@ class WorkbenchService:
         self._lock = asyncio.Lock()
         self._discovery_executor = discovery_executor or self._execute_discovery
         self._subprocess_factory = subprocess_factory or asyncio.create_subprocess_exec
+        self.container_runner = container_runner or ContainerReplayRunner()
+        self.approval_timeout_seconds = max(0.05, float(approval_timeout_seconds))
 
     @staticmethod
     def _safe_url(url: str) -> str:
@@ -365,6 +380,9 @@ class WorkbenchService:
             "steps": request.steps,
             "value_refs": sorted(request.secrets),
             "expected_assertions": request.expected_assertions,
+            "allowed_mutations": [
+                item.model_dump() for item in request.allowed_mutations
+            ],
         }
         try:
             workflow = WorkflowInput.model_validate(workflow_data)
@@ -444,6 +462,12 @@ class WorkbenchService:
                     "status": run.status,
                     "message": run.error_summary,
                 })
+            finally:
+                # Guardrail #3: always clean up pending approval waiters on cancellation/completion
+                if run.approval_future is not None and not run.approval_future.done():
+                    run.approval_future.cancel()
+                run.approval_future = None
+                run.pending_approval = None
             try:
                 self._sync_telemetry_from_action_log(run)
             except WorkbenchError as exc:
@@ -496,6 +520,34 @@ class WorkbenchService:
             event_type = str(event.pop("event", "progress"))
             self._emit(run, event_type, event)
 
+        async def request_human_approval(payload: dict[str, Any]) -> dict[str, Any]:
+            loop = asyncio.get_running_loop()
+            future: asyncio.Future[dict[str, Any]] = loop.create_future()
+            safe_payload = self._redact_data(run, dict(payload))
+            run.pending_approval = safe_payload
+            run.approval_future = future
+            run.status = "WAITING_APPROVAL"
+            try:
+                return await asyncio.wait_for(
+                    future,
+                    timeout=self.approval_timeout_seconds,
+                )
+            except asyncio.TimeoutError:
+                return {
+                    "run_id": run.run_id,
+                    "action_hash": safe_payload.get("action_hash", ""),
+                    "decision": "rejected",
+                    "approver_id": "timeout",
+                    "timestamp": datetime.now(timezone.utc).isoformat(),
+                }
+            finally:
+                if not future.done():
+                    future.cancel()
+                run.approval_future = None
+                run.pending_approval = None
+                if run.status == "WAITING_APPROVAL":
+                    run.status = "RUNNING"
+
         orchestrator = Orchestrator(
             browser=browser,
             snapshot_manager=snapshots,
@@ -507,6 +559,7 @@ class WorkbenchService:
             action_logger=logger,
             llm_client=llm,
             progress_callback=progress,
+            approval_callback=request_human_approval,
         )
         try:
             log = await orchestrator.run(workflow)
@@ -568,8 +621,52 @@ class WorkbenchService:
             "replay_status": run.replay_status,
             "replay_duration_seconds": run.replay_duration_seconds,
             "available_secret_keys": sorted(run.secret_values),
+            "pending_approval": self._redact_data(run, run.pending_approval),
         }
         return response
+
+    def get_pending_approval(self, run_id: str) -> dict[str, Any]:
+        run = self._load_run(run_id)
+        return {
+            "run_id": run.run_id,
+            "status": run.status,
+            "pending_approval": self._redact_data(run, run.pending_approval),
+        }
+
+    def submit_approval(
+        self,
+        run_id: str,
+        request: ApprovalDecisionRequest,
+    ) -> dict[str, Any]:
+        run = self._load_run(run_id)
+        if (
+            run.pending_approval is None
+            or run.approval_future is None
+            or run.approval_future.done()
+        ):
+            raise WorkbenchError(409, "No pending human approval for this run")
+        expected_hash = str(run.pending_approval.get("action_hash") or "")
+        if request.action_hash != expected_hash:
+            raise WorkbenchError(400, "Approval action_hash does not match pending action")
+        if not PolicyEngine.is_valid_human_approver(request.approver_id):
+            raise WorkbenchError(
+                403,
+                "Approver identity cannot be empty or an LLM/agent identifier",
+            )
+        record = {
+            "run_id": run.run_id,
+            "action_hash": request.action_hash,
+            "decision": request.decision,
+            "approver_id": request.approver_id.strip(),
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "operation": str(run.pending_approval.get("operation") or ""),
+            "risk_tier": str(run.pending_approval.get("risk_tier") or ""),
+            "target_label": str(run.pending_approval.get("target_label") or ""),
+        }
+        run.approval_future.set_result(record)
+        run.pending_approval = None
+        run.status = "RUNNING"
+        return record
 
     async def stream_events(
         self,
@@ -597,7 +694,7 @@ class WorkbenchService:
                     f"event: {event['event']}\n"
                     f"data: {json.dumps(event['data'], ensure_ascii=False)}\n\n"
                 )
-            if run.status not in {"QUEUED", "RUNNING"}:
+            if run.status not in {"QUEUED", "RUNNING", "WAITING_APPROVAL"}:
                 break
             if not pending:
                 yield ": keep-alive\n\n"
@@ -794,6 +891,24 @@ class WorkbenchService:
             raise WorkbenchError(409, "Only completed discovery runs can be replayed")
         if run.replay_task is not None and not run.replay_task.done():
             raise WorkbenchError(409, "A replay is already running")
+        if request.execution_mode == "container" and request.visible_browser:
+            raise WorkbenchError(
+                400,
+                "Containerized replay only supports headless execution",
+            )
+        if request.execution_mode == "local" and request.visible_browser:
+            if not request.developer_confirmed:
+                raise WorkbenchError(
+                    403,
+                    "Opt-in local headed host Chrome replay requires explicit developer confirmation",
+                )
+        if request.execution_mode == "container":
+            docker_ok, docker_detail = self.container_runner.is_docker_available()
+            if not docker_ok:
+                raise WorkbenchError(
+                    503,
+                    f"Containerized replay failed closed because Docker is unavailable: {docker_detail}",
+                )
         self._validate_secrets(request.secrets)
         unauthorized = set(request.secrets) - set(run.required_secret_keys)
         if unauthorized:
@@ -804,7 +919,7 @@ class WorkbenchService:
         run.replay_secret_values = dict(request.secrets)
         self._emit(run, "replay_status", {
             "status": "QUEUED",
-            "message": "Zero-token replay queued",
+            "message": f"Zero-token replay queued ({request.execution_mode})",
         })
         run.replay_start_event_id = run.event_sequence
         self._persist_metadata(run)
@@ -825,10 +940,6 @@ class WorkbenchService:
                 "status": "RUNNING",
                 "message": "Running standalone pytest suite (0 LLM tokens)",
             })
-            env = os.environ.copy()
-            env.pop("OPENAI_API_KEY", None)
-            for key in run.required_secret_keys:
-                env.pop(key, None)
             secrets = {**run.secret_values, **run.replay_secret_values}
             missing = set(run.required_secret_keys) - set(secrets)
             if missing:
@@ -841,13 +952,46 @@ class WorkbenchService:
                 run.replay_secret_values.clear()
                 return
 
-            env.update(secrets)
-            env["AI_QA_HEADLESS"] = "0" if request.visible_browser else "1"
-            env["AI_QA_DEMO_HOLD_SECONDS"] = (
-                "2" if request.visible_browser else "0"
-            )
-            target = str(self._run_directory(run.run_id))
-            command = [sys.executable, "-m", "pytest", "-v", target]
+            target = self._run_directory(run.run_id)
+            egress_policy = build_egress_rules(run.allowed_domains)
+            if request.execution_mode == "container":
+                try:
+                    command = self.container_runner.build_container_command(
+                        suite_dir=target,
+                        egress_policy=egress_policy,
+                        secret_env=secrets,
+                        visible_browser=request.visible_browser,
+                    )
+                except ContainerIsolationError as exc:
+                    run.replay_status = "FAIL"
+                    safe_error = str(self._redact_data(run, str(exc)))[:500]
+                    run.replay_output.append(safe_error)
+                    self._emit(run, "replay_output", {"stream": "stderr", "line": safe_error})
+                    self._emit(run, "replay_complete", {
+                        "status": "FAIL",
+                        "duration_seconds": 0.0,
+                        "input_tokens": 0,
+                        "output_tokens": 0,
+                    })
+                    self._persist_metadata(run)
+                    run.replay_secret_values.clear()
+                    return
+                env = {"PATH": os.environ.get("PATH", "")}
+            else:
+                env = os.environ.copy()
+                env.pop("OPENAI_API_KEY", None)
+                env.pop("DOCKER_HOST", None)
+                for key in run.required_secret_keys:
+                    env.pop(key, None)
+                env.update(secrets)
+                env["AI_QA_HEADLESS"] = "0" if request.visible_browser else "1"
+                env["AI_QA_DEMO_HOLD_SECONDS"] = (
+                    "2" if request.visible_browser else "0"
+                )
+                env["AI_QA_ALLOWED_DOMAINS"] = ",".join(egress_policy.allowed_domains)
+                env["AI_QA_HOST_RESOLVER_RULES"] = egress_policy.host_resolver_rules
+                env["AI_QA_PROXY_PAC_URL"] = egress_policy.proxy_pac_url
+                command = [sys.executable, "-m", "pytest", "-v", str(target)]
             process = None
             readers: list[asyncio.Task[None]] = []
             try:

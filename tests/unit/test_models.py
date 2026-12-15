@@ -12,6 +12,7 @@ from config.settings import (
     load_settings,
 )
 from src.models.action_log import (
+    ApprovalRecord,
     AssertionRecord,
     LocatorMetadata,
     ModelTransitionRecord,
@@ -21,7 +22,7 @@ from src.models.action_log import (
 )
 from src.models.ir import IRAssertion, IRStep, TestWorkflowIR
 from src.models.llm_contract import LLMResponse
-from src.models.workflow import WorkflowInput
+from src.models.workflow import AllowedMutation, WorkflowInput
 
 
 def test_valid_workflow_input_contract():
@@ -317,3 +318,40 @@ def test_action_log_accepts_model_transitions_and_reconciliation_outcome():
 
     assert log.steps[0].reconciliation_outcome == "CONFIRMED_COMPLETED"
     assert log.model_transitions[0].to_model == "fallback-model"
+
+
+def test_allowed_mutation_schema_and_frozen_approval_record():
+    workflow = WorkflowInput(
+        test_name="create_order",
+        start_url="https://staging.example.com/orders",
+        steps=["Create order"],
+        allowed_mutations=[
+            AllowedMutation(
+                operation="create",
+                resource_type="order",
+                permitted_scope="/orders",
+                approval_required=False,
+            )
+        ],
+    )
+    assert workflow.allowed_mutations[0].operation == "create"
+
+    with pytest.raises(ValidationError, match="raw secret templates"):
+        AllowedMutation(
+            operation="update",
+            resource_type="profile",
+            permitted_scope="{{SECRET}}",
+        )
+
+    approval = ApprovalRecord(
+        run_id="run_1",
+        action_hash="abc123",
+        approver_id="qa.engineer@example.com",
+        timestamp=datetime.now(timezone.utc),
+        decision="approved",
+        operation="delete",
+        risk_tier="destructive_irreversible",
+        target_label="Delete account",
+    )
+    with pytest.raises(ValidationError):
+        approval.decision = "rejected"  # type: ignore[misc]

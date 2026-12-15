@@ -12,7 +12,15 @@ from selenium.webdriver.support.ui import WebDriverWait as SeleniumWebDriverWait
 
 from src.compiler.compiler import Compiler
 from src.compiler.ir_builder import IRBuildError, IRBuilder
-from src.compiler.validator import ValidationError, Validator
+from src.compiler.validator import (
+    BLOCKED_EGRESS_CIDRS,
+    BLOCKED_METADATA_HOSTS,
+    ContainerIsolationError,
+    ContainerReplayRunner,
+    ValidationError,
+    Validator,
+    build_egress_rules,
+)
 from src.models.action_log import (
     AssertionRecord,
     LocatorMetadata,
@@ -559,3 +567,62 @@ def test_generated_click_timeout_preserves_stale_element_cause(
 
     assert isinstance(exc_info.value.__cause__, StaleElementReferenceException)
     assert element.click_attempts > 1
+
+
+def test_stage_one_static_validation_is_explicitly_untrusted_and_conftest_has_egress_hooks(
+    tmp_path,
+):
+    ir = IRBuilder().build(verified_log())
+    out_dir = tmp_path / "egress_suite"
+    Compiler().render(ir, out_dir)
+    report = Validator().validate(ir, out_dir)
+
+    assert report.stage == "static_validation"
+    assert report.trusted_for_execution is False
+    conftest = (out_dir / "conftest.py").read_text(encoding="utf-8")
+    assert "AI_QA_HOST_RESOLVER_RULES" in conftest
+    assert "AI_QA_PROXY_PAC_URL" in conftest
+    assert "--host-resolver-rules=" in conftest
+    assert "--proxy-pac-url=" in conftest
+
+
+def test_stage_two_egress_rules_and_container_command_isolation(tmp_path):
+    policy = build_egress_rules(["www.saucedemo.com", "169.254.169.254", "10.0.0.5"])
+    assert policy.allowed_domains == ("www.saucedemo.com",)
+    assert "169.254.169.254" in policy.blocked_metadata_hosts
+    assert "10.0.0.0/8" in policy.blocked_cidrs
+    assert "MAP * ~NOTFOUND" in policy.host_resolver_rules
+    assert "EXCLUDE www.saucedemo.com" in policy.host_resolver_rules
+    assert "169.254.169.254" not in policy.host_resolver_rules
+    assert "PROXY 127.0.0.1:0" in policy.pac_script
+    assert policy.proxy_pac_url.startswith("data:application/x-ns-proxy-autoconfig;base64,")
+
+    suite_dir = tmp_path / "suite"
+    suite_dir.mkdir()
+    runner = ContainerReplayRunner()
+    cmd = runner.build_container_command(
+        suite_dir=suite_dir,
+        egress_policy=policy,
+        secret_env={"QA_PASSWORD": "secret", "OPENAI_API_KEY": "should-not-leak", "DOCKER_HOST": "tcp://evil"},
+        visible_browser=False,
+    )
+    joined = " ".join(cmd)
+    assert "--user 65534:65534" in joined
+    assert "--read-only" in joined
+    assert "--cap-drop=ALL" in joined
+    assert "--security-opt=no-new-privileges:true" in joined
+    assert "--tmpfs /tmp:rw,noexec,nosuid,size=512m" in joined
+    assert "--pids-limit 128" in joined
+    assert "docker.sock" not in joined
+    assert "OPENAI_API_KEY" not in joined
+    assert "DOCKER_HOST" not in joined
+    assert "QA_PASSWORD=secret" in cmd
+    assert "AI_QA_HEADLESS=1" in cmd
+
+    with pytest.raises(ContainerIsolationError, match="headless"):
+        runner.build_container_command(
+            suite_dir=suite_dir,
+            egress_policy=policy,
+            secret_env={},
+            visible_browser=True,
+        )
