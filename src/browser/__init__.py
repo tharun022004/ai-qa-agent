@@ -12,6 +12,11 @@ from .locator_engine import (
     ObstructedElementError,
     StaleElementError,
 )
+from .pii_redactor import (
+    PIIRedactionBlockedError,
+    PIIRedactionResult,
+    PIIScreenshotRedactor,
+)
 from .snapshot_manager import (
     InvalidSnapshotIdError,
     InvalidatedSnapshotError,
@@ -52,6 +57,9 @@ __all__ = [
     "ElementClickInterceptedAdapterError",
     "MCPDisconnectedError",
     "NoSuchElementAdapterError",
+    "PIIRedactionBlockedError",
+    "PIIRedactionResult",
+    "PIIScreenshotRedactor",
     "SchemaValidationAdapterError",
     "SeleniumMCPClient",
     "StaleElementAdapterError",

@@ -13,6 +13,7 @@ from src.models.action_log import (
     ModelTransitionRecord,
     TokenTelemetry,
     VerifiedActionStep,
+    VisualRedactionRecord,
     WorkflowExecutionLog,
 )
 
@@ -37,6 +38,9 @@ class ActionLogger:
         self.token_telemetry = TokenTelemetry()
         self.model_transitions: list[ModelTransitionRecord] = []
         self.approvals: list[ApprovalRecord] = []
+        self.visual_fallback_invocations: int = 0
+        self.visual_trigger_reasons: list[str] = []
+        self.visual_redaction_outcomes: list[VisualRedactionRecord] = []
 
     def set_start_url(self, start_url: str) -> None:
         self.start_url = self.redactor.redact(start_url)
@@ -140,6 +144,37 @@ class ActionLogger:
         self.approvals.append(sanitized)
         return sanitized
 
+    def record_visual_event(
+        self,
+        *,
+        turn: int,
+        trigger_reason: str,
+        outcome: str,
+        blocked_reason: str | None = None,
+        masked_region_count: int = 0,
+        timestamp: datetime | None = None,
+    ) -> VisualRedactionRecord:
+        sanitized_reason = str(self.redactor.redact(trigger_reason))[:200] or "visual_fallback"
+        sanitized_block = (
+            str(self.redactor.redact(blocked_reason))[:500]
+            if blocked_reason is not None
+            else None
+        )
+        record = VisualRedactionRecord(
+            turn=max(1, int(turn)),
+            trigger_reason=sanitized_reason,
+            outcome=outcome,  # type: ignore[arg-type]
+            blocked_reason=sanitized_block,
+            masked_region_count=max(0, int(masked_region_count)),
+            timestamp=timestamp or datetime.now(timezone.utc),
+        )
+        if outcome in {"redacted_and_sent", "blocked_fail_closed"}:
+            self.visual_fallback_invocations += 1
+        if sanitized_reason not in self.visual_trigger_reasons:
+            self.visual_trigger_reasons.append(sanitized_reason)
+        self.visual_redaction_outcomes.append(record)
+        return record
+
     def build_log(
         self,
         status: str = "RUNNING",
@@ -154,6 +189,9 @@ class ActionLogger:
             token_telemetry=self.token_telemetry,
             model_transitions=self.model_transitions,
             approvals=self.approvals,
+            visual_fallback_invocations=self.visual_fallback_invocations,
+            visual_trigger_reasons=self.visual_trigger_reasons,
+            visual_redaction_outcomes=self.visual_redaction_outcomes,
             workflow_id=self.workflow_id,
         )
 

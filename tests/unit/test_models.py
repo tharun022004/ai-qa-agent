@@ -18,11 +18,13 @@ from src.models.action_log import (
     ModelTransitionRecord,
     TokenTelemetry,
     VerifiedActionStep,
+    VisualRedactionRecord,
     WorkflowExecutionLog,
 )
 from src.models.ir import ContextHop, IRAssertion, IRLocator, IRStep, TestWorkflowIR
 from src.models.llm_contract import LLMResponse
 from src.models.workflow import AllowedMutation, WorkflowInput
+from src.orchestration.vision_client import VisualFallbackHint
 
 
 def test_valid_workflow_input_contract():
@@ -496,3 +498,36 @@ def test_legacy_json_without_context_chain_deserializes_cleanly():
     assert parsed_ir.steps[0].context_chain == []
     assert parsed_ir.assertions[0].context_chain == []
     assert all(loc.context_chain == [] for loc in parsed_ir.locators)
+    assert parsed_log.visual_fallback_invocations == 0
+    assert parsed_log.visual_trigger_reasons == []
+    assert parsed_log.visual_redaction_outcomes == []
+
+
+def test_visual_redaction_telemetry_and_read_only_hint_contracts():
+    assert set(TokenTelemetry.model_fields.keys()) == {
+        "input_tokens",
+        "output_tokens",
+        "llm_calls",
+        "retry_tokens",
+    }
+    rec = VisualRedactionRecord(
+        turn=2,
+        trigger_reason="canvas_or_image_control_detected",
+        outcome="blocked_fail_closed",
+        blocked_reason="Cross-origin iframe visible on screen",
+        masked_region_count=0,
+        timestamp=datetime.now(timezone.utc),
+    )
+    with pytest.raises(ValidationError):
+        rec.outcome = "redacted_and_sent"  # type: ignore[misc]
+
+    hint = VisualFallbackHint(
+        target_description="Signature canvas area below billing summary",
+        matched_label="Sign here",
+        control_type="canvas",
+        confidence="MEDIUM",
+    )
+    assert hint.control_type == "canvas"
+
+    with pytest.raises(ValidationError, match="forbidden HTML, XPath, or template syntax"):
+        VisualFallbackHint(target_description="<html onclick='x'>Click //*[@id='x']")

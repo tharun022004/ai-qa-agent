@@ -5,6 +5,7 @@ from .action_log import (
     ModelTransitionRecord,
     TokenTelemetry,
     VerifiedActionStep,
+    VisualRedactionRecord,
     WorkflowExecutionLog,
 )
 from .ir import (
@@ -25,6 +26,7 @@ __all__ = [
     "ModelTransitionRecord",
     "TokenTelemetry",
     "VerifiedActionStep",
+    "VisualRedactionRecord",
     "WorkflowExecutionLog",
     "ContextHop",
     "IRAssertion",

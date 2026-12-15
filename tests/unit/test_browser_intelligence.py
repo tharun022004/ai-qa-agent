@@ -823,6 +823,7 @@ def test_locator_engine_css_shadow_validation_and_context_snapshot_flags(locator
         "nested_iframe_shadow_dom",
         "accessibility_inspection",
         "virtualized_tables",
+        "canvas_controls",
     }
     assert matrix["closed_shadow_dom"].status == "unsupported"
     assert matrix["open_shadow_dom"].status == "partially_supported"
@@ -831,6 +832,12 @@ def test_locator_engine_css_shadow_validation_and_context_snapshot_flags(locator
     assert matrix["nested_iframe_shadow_dom"].status == "partially_supported"
     assert matrix["accessibility_inspection"].status == "partially_supported"
     assert matrix["virtualized_tables"].status == "partially_supported"
+    assert matrix["canvas_controls"].status == "partially_supported"
+
+    unredacted_matrix = BrowserCapabilityMatrix.evaluate(
+        visual_redaction_configured=False,
+    )
+    assert unredacted_matrix["canvas_controls"].status == "unsupported"
 
     # Even with all live_*_verified flags enabled, structural limits remain guarded
     live_matrix = BrowserCapabilityMatrix.evaluate(
@@ -841,6 +848,8 @@ def test_locator_engine_css_shadow_validation_and_context_snapshot_flags(locator
         live_nested_chain_verified=True,
         live_accessibility_verified=True,
         live_virtualized_verified=True,
+        live_canvas_visual_verified=True,
+        visual_redaction_configured=True,
         closed_shadow_detected=True,
     )
     assert live_matrix["closed_shadow_dom"].status == "unsupported"
@@ -850,11 +859,15 @@ def test_locator_engine_css_shadow_validation_and_context_snapshot_flags(locator
     assert live_matrix["same_origin_iframe"].status == "supported"
     assert live_matrix["nested_iframe_shadow_dom"].status == "supported"
     assert live_matrix["accessibility_inspection"].status == "supported"
+    assert live_matrix["canvas_controls"].status == "supported"
 
     distiller_text = Path("src/browser/dom_distiller.js").read_text(encoding="utf-8")
     assert "function buildCssLocator" in distiller_text
     assert "function getAccessibilityDetails" in distiller_text
     assert "function detectVirtualizedContainers" in distiller_text
     assert "function readVirtualizedRows" in distiller_text
+    assert "function collectVisualControls" in distiller_text
+    assert "function extractSensitiveRegions" in distiller_text
     assert "closed_shadow_hosts" in distiller_text
     assert "cross_origin_iframes" in distiller_text
+    assert "visual_controls" in distiller_text

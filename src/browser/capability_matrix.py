@@ -30,6 +30,8 @@ class BrowserCapabilityMatrix:
         live_nested_chain_verified: bool = False,
         live_accessibility_verified: bool = False,
         live_virtualized_verified: bool = False,
+        live_canvas_visual_verified: bool = False,
+        visual_redaction_configured: bool = True,
         closed_shadow_detected: bool = False,
     ) -> dict[str, CapabilityEntry]:
         return {
@@ -127,6 +129,33 @@ class BrowserCapabilityMatrix:
                     "Verified bounded virtualized scrolling in live browser"
                     if live_virtualized_verified
                     else "Bounded visible-row discovery implemented; off-screen unrendered rows require scrolling"
+                ),
+            ),
+            "canvas_controls": CapabilityEntry(
+                capability="canvas_controls",
+                status=(
+                    "unsupported"
+                    if not visual_redaction_configured
+                    else (
+                        "supported"
+                        if live_canvas_visual_verified
+                        else "partially_supported"
+                    )
+                ),
+                boundary=(
+                    "Gated strictly read-only visual fallback after local fail-closed PNG PII "
+                    "redaction; fails closed to NEED_HUMAN if coordinate scaling or region "
+                    "extraction cannot be verified or uninspectable surfaces exist."
+                ),
+                evidence=(
+                    "Verified live canvas visual fallback with fail-closed PII redaction"
+                    if (live_canvas_visual_verified and visual_redaction_configured)
+                    else (
+                        "Local fail-closed PII screenshot redactor and read-only vision helper "
+                        "implemented; verified via unit mocks only (unverified in live browser)"
+                        if visual_redaction_configured
+                        else "Visual fallback disabled because fail-closed PII redactor is unavailable"
+                    )
                 ),
             ),
         }

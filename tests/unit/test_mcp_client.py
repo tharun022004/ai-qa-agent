@@ -755,3 +755,117 @@ async def test_mcp_client_virtualized_table_bounds_bottom_and_recycled_nodes(mon
     assert client.last_virtualized_discovery["identity_reliable"] is False
     assert client.last_virtualized_discovery["identity_mode"] == "heuristic_text"
     assert client.last_virtualized_discovery["stop_reason"] == "bottom_reached"
+
+
+@pytest.mark.asyncio
+async def test_mcp_client_visual_controls_and_in_memory_screenshot_guard(monkeypatch):
+    import base64
+    import struct
+    import zlib
+    from src.browser.pii_redactor import PIIRedactionBlockedError, PNG_SIGNATURE, _make_chunk
+
+    session = mock_session()
+    client = SeleniumMCPClient(session=session)
+    await client.connect()
+
+    # Valid tiny PNG in memory (data URI) accepted without writing to disk
+    ihdr = _make_chunk(b"IHDR", struct.pack(">IIBBBBB", 2, 2, 8, 2, 0, 0, 0))
+    idat = _make_chunk(b"IDAT", zlib.compress(b"\x00\x00\x00\x00\x00\x00\x00" * 2))
+    tiny_png = PNG_SIGNATURE + ihdr + idat + _make_chunk(b"IEND", b"")
+    b64 = base64.b64encode(tiny_png).decode("ascii")
+
+    monkeypatch.setattr(client, "take_screenshot", AsyncMock(return_value=f"data:image/png;base64,{b64}"))
+    captured = await client.capture_in_memory_screenshot_bytes()
+    assert captured == tiny_png
+
+    # Rejects disk-path-only screenshot responses and non-PNG data
+    monkeypatch.setattr(client, "take_screenshot", AsyncMock(return_value="/tmp/unredacted_shot.png"))
+    with pytest.raises(PIIRedactionBlockedError, match="Disk screenshot paths are unsupported"):
+        await client.capture_in_memory_screenshot_bytes()
+
+    for disk_path in (
+        r"C:\Users\qa\AppData\Local\Temp\unredacted.png",
+        r"\\server\share\shot.png",
+        "shot.png",
+    ):
+        monkeypatch.setattr(client, "take_screenshot", AsyncMock(return_value=disk_path))
+        with pytest.raises(PIIRedactionBlockedError, match="Disk screenshot paths are unsupported"):
+            await client.capture_in_memory_screenshot_bytes()
+
+    monkeypatch.setattr(client, "take_screenshot", AsyncMock(return_value={"path": "/tmp/shot.png"}))
+    with pytest.raises(PIIRedactionBlockedError, match="did not contain in-memory PNG bytes"):
+        await client.capture_in_memory_screenshot_bytes()
+
+    monkeypatch.setattr(client, "take_screenshot", AsyncMock(return_value=b"JFIF-not-a-png"))
+    with pytest.raises(PIIRedactionBlockedError, match="not a PNG image"):
+        await client.capture_in_memory_screenshot_bytes()
+
+    monkeypatch.setattr(client, "take_screenshot", AsyncMock(return_value=tiny_png))
+    assert await client.capture_in_memory_screenshot_bytes() == tiny_png
+
+    monkeypatch.setattr(client, "take_screenshot", AsyncMock(return_value={"base64": b64}))
+    assert await client.capture_in_memory_screenshot_bytes() == tiny_png
+
+    # extract_sensitive_regions invokes zero-arg distiller helper (no raw secrets in args)
+    recorded_args = []
+
+    async def fake_exec(script, args=None):
+        recorded_args.append(args)
+        if "window.__AI_QA_ALLOWED_DOMAINS__=[" in script:
+            return {
+                "mutation_version": 1,
+                "current_url": "https://app.example.com",
+                "elements": [
+                    {
+                        "tag": "button",
+                        "role": "button",
+                        "accessible_name": "Save",
+                        "visible_label": "Save",
+                        "locator_type": "css",
+                        "locator": "#save",
+                        "rule_tier": 1,
+                        "stability_score": "HIGH",
+                    }
+                ],
+                "visual_controls": [
+                    {"tag": "canvas", "role": "canvas", "label": "Signature", "rect": {"x": 10, "y": 10, "width": 50, "height": 20}},
+                ],
+            }
+        if "extractSensitiveRegions" in script:
+            return {"viewport": {"width": 100, "height": 100, "dpr": 1.0}, "regions": []}
+        return {}
+
+    monkeypatch.setattr(client, "execute_script", fake_exec)
+    monkeypatch.setattr(client, "read_accessibility_tree", AsyncMock(return_value=({"nodes": []}, "js_fallback")))
+    regions = await client.extract_sensitive_regions()
+    assert regions["viewport"]["dpr"] == 1.0
+    assert recorded_args[0] == []
+
+    snapshot_id, result_payload, prompt_data = await client.extract_dom_snapshot()
+    assert result_payload["visual_controls"][0]["tag"] == "canvas"
+    assert result_payload["capability_matrix"]["canvas_controls"]["status"] == "partially_supported"
+    # 90-row default LLM element rows must not be inflated with visual_controls
+    assert len(client.snapshot_manager.get_snapshot(snapshot_id)["mapping"]) == 1
+    assert "Signature" not in prompt_data["prompt"]
+
+
+@pytest.mark.asyncio
+async def test_mcp_client_capture_screenshot_omits_output_path_via_call_tool():
+    import base64
+    import struct
+    import zlib
+    from src.browser.pii_redactor import PNG_SIGNATURE, _make_chunk
+
+    ihdr = _make_chunk(b"IHDR", struct.pack(">IIBBBBB", 2, 2, 8, 2, 0, 0, 0))
+    idat = _make_chunk(b"IDAT", zlib.compress(b"\x00\x00\x00\x00\x00\x00\x00" * 2))
+    tiny_png = PNG_SIGNATURE + ihdr + idat + _make_chunk(b"IEND", b"")
+    b64 = base64.b64encode(tiny_png).decode("ascii")
+
+    session = mock_session()
+    session.call_tool.return_value = result(f"data:image/png;base64,{b64}")
+    client = SeleniumMCPClient(session=session)
+    await client.connect()
+
+    captured = await client.capture_in_memory_screenshot_bytes()
+    assert captured == tiny_png
+    session.call_tool.assert_awaited_once_with("take_screenshot", {})

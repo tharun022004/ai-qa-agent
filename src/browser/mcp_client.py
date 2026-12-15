@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import json
 import re
 import time
@@ -13,6 +14,7 @@ from mcp.client.stdio import stdio_client
 from config.settings import load_settings
 from src.browser.capability_matrix import BrowserCapabilityMatrix
 from src.browser.locator_engine import LocatorEngine
+from src.browser.pii_redactor import PIIRedactionBlockedError, PNG_SIGNATURE
 from src.browser.snapshot_manager import SnapshotManager
 from src.models.ir import ContextHop
 
@@ -591,6 +593,77 @@ class SeleniumMCPClient:
             arguments["outputPath"] = output_path
         return await self.call_tool("take_screenshot", arguments)
 
+    async def capture_in_memory_screenshot_bytes(self) -> bytes:
+        """Capture an in-memory PNG buffer without passing disk paths (fail closed otherwise)."""
+        raw = await self.take_screenshot(output_path=None)
+        if isinstance(raw, (bytes, bytearray)):
+            data = bytes(raw)
+        elif isinstance(raw, Mapping):
+            candidate = raw.get("image") or raw.get("data") or raw.get("base64") or ""
+            if not isinstance(candidate, str) or not candidate.strip():
+                raise PIIRedactionBlockedError("Screenshot payload did not contain in-memory PNG bytes")
+            raw = candidate
+            data = b""
+        elif not isinstance(raw, str):
+            raise PIIRedactionBlockedError("Unsupported in-memory screenshot return type")
+        else:
+            data = b""
+
+        if not data:
+            text = raw.strip()
+            if text.startswith("{"):
+                try:
+                    parsed = json.loads(text)
+                except json.JSONDecodeError as exc:
+                    raise PIIRedactionBlockedError("Malformed JSON screenshot payload") from exc
+                if not isinstance(parsed, Mapping):
+                    raise PIIRedactionBlockedError("Screenshot JSON payload must be an object")
+                candidate = parsed.get("image") or parsed.get("data") or parsed.get("base64") or ""
+                if not isinstance(candidate, str) or not candidate.strip():
+                    raise PIIRedactionBlockedError("Screenshot JSON lacked base64 PNG data")
+                text = candidate.strip()
+
+            if text.startswith("data:image/png;base64,"):
+                text = text.split(",", 1)[1]
+            elif (
+                "\\" in text
+                or text.lower().endswith(".png")
+                or bool(re.match(r"^[A-Za-z]:[\\/]", text))
+                or text.startswith(("/", "~/", "./", "../"))
+            ):
+                # Disk paths returned by external servers are rejected to fail closed cleanly
+                raise PIIRedactionBlockedError("Disk screenshot paths are unsupported; require in-memory PNG")
+
+            try:
+                data = base64.b64decode(text, validate=True)
+            except Exception as exc:
+                raise PIIRedactionBlockedError(
+                    "In-memory screenshot is neither PNG bytes nor valid base64"
+                ) from exc
+
+        if not data.startswith(PNG_SIGNATURE):
+            raise PIIRedactionBlockedError("Captured screenshot is not a PNG image")
+        return data
+
+    async def extract_sensitive_regions(self) -> dict[str, Any]:
+        """Extract local DOM sensitive-region geometry without passing raw secrets to JS."""
+        distiller_path = Path(__file__).with_name("dom_distiller.js")
+        snippet = distiller_path.read_text(encoding="utf-8")
+        result = await self.execute_script(
+            "return (function(){"
+            "if(!window.__AI_QA_DOM_DISTILLER__){"
+            f"(function(){{{snippet}}})();"
+            "}"
+            "return window.__AI_QA_DOM_DISTILLER__ && "
+            "window.__AI_QA_DOM_DISTILLER__.extractSensitiveRegions "
+            "? window.__AI_QA_DOM_DISTILLER__.extractSensitiveRegions() : null;"
+            "})();",
+            [],
+        )
+        if not isinstance(result, dict) or not isinstance(result.get("viewport"), dict):
+            raise PIIRedactionBlockedError("Failed to extract local DOM sensitive region geometry")
+        return result
+
     async def switch_to_frame(
         self,
         by: str,
@@ -1030,6 +1103,7 @@ class SeleniumMCPClient:
         closed_shadow_hosts = list(payload.get("closed_shadow_hosts") or [])
         cross_origin_iframes = list(payload.get("cross_origin_iframes") or [])
         virtualized_containers = list(payload.get("virtualized_containers") or [])
+        visual_controls = list(payload.get("visual_controls") or [])
 
         # Driver-level cross-origin iframe inspection (guarded finally default_content)
         if cross_origin_iframes and "frame" in self.tool_schemas:
@@ -1102,6 +1176,7 @@ class SeleniumMCPClient:
             closed_shadow_hosts=closed_shadow_hosts,
             cross_origin_iframes=cross_origin_iframes,
             virtualized_containers=virtualized_containers,
+            visual_controls=visual_controls,
             accessibility_source=accessibility_source,
         )
         capability_matrix = {
@@ -1109,6 +1184,8 @@ class SeleniumMCPClient:
             for name, entry in BrowserCapabilityMatrix.evaluate(
                 accessibility_source=accessibility_source,
                 closed_shadow_detected=bool(closed_shadow_hosts),
+                live_canvas_visual_verified=False,
+                visual_redaction_configured=True,
             ).items()
         }
         result_payload = {
@@ -1118,6 +1195,7 @@ class SeleniumMCPClient:
             "closed_shadow_hosts": closed_shadow_hosts,
             "cross_origin_iframes": cross_origin_iframes,
             "virtualized_containers": virtualized_containers,
+            "visual_controls": visual_controls,
             "accessibility_source": accessibility_source,
             "capability_matrix": capability_matrix,
         }

@@ -1030,12 +1030,356 @@
     };
   }
 
+  function collectVisualControls(rootNode, contextChain, visualControls, seenVisual) {
+    if (!rootNode || typeof rootNode.querySelectorAll !== "function") {
+      return;
+    }
+    var candidates = Array.prototype.slice.call(
+      rootNode.querySelectorAll("canvas,input[type='image'],[role='img'][tabindex],img[onclick],svg[onclick]")
+    );
+    candidates.forEach(function (el) {
+      if (hasHiddenOrInertAncestor(el)) {
+        return;
+      }
+      var rect = el.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) {
+        return;
+      }
+      var tag = el.tagName.toLowerCase();
+      var label = getLabel(el) || normalizedText(el.getAttribute("alt")) || normalizedText(el.getAttribute("title")) || "";
+      var key = JSON.stringify(contextChain) + "::" + tag + "::" + label + "::" + Math.round(rect.left) + ":" + Math.round(rect.top);
+      if (seenVisual[key]) {
+        return;
+      }
+      seenVisual[key] = true;
+      visualControls.push({
+        tag: tag,
+        role: getRole(el) || (tag === "canvas" ? "canvas" : "img"),
+        label: label.slice(0, 160),
+        rect: {
+          x: rect.left,
+          y: rect.top,
+          width: rect.width,
+          height: rect.height
+        },
+        context_chain: contextChain.slice()
+      });
+    });
+  }
+
+  function extractSensitiveRegions() {
+    var vw = Number(window.innerWidth || 0);
+    var vh = Number(window.innerHeight || 0);
+    var rawDpr = window.devicePixelRatio;
+    var dpr = typeof rawDpr === "number" && isFinite(rawDpr) && rawDpr > 0 ? rawDpr : 0;
+    var regions = [];
+    var sensitiveTargets = [];
+    var overlayCandidates = [];
+    var textCandidates = [];
+    var uninspectableRegions = [];
+
+    function clampViewportRect(rect) {
+      if (!rect || vw <= 0 || vh <= 0) {
+        return null;
+      }
+      var x1 = Math.max(0, Math.min(vw, Number(rect.left || 0)));
+      var y1 = Math.max(0, Math.min(vh, Number(rect.top || 0)));
+      var x2 = Math.max(0, Math.min(vw, Number(rect.right || 0)));
+      var y2 = Math.max(0, Math.min(vh, Number(rect.bottom || 0)));
+      var width = x2 - x1;
+      var height = y2 - y1;
+      if (width <= 0 || height <= 0) {
+        return null;
+      }
+      return { x: x1, y: y1, width: width, height: height };
+    }
+
+    function pushRegion(el, category) {
+      if (!el || hasHiddenOrInertAncestor(el)) {
+        return;
+      }
+      var clamped = clampViewportRect(el.getBoundingClientRect());
+      if (!clamped) {
+        return;
+      }
+      regions.push({
+        x: clamped.x,
+        y: clamped.y,
+        width: clamped.width,
+        height: clamped.height,
+        category: category
+      });
+      sensitiveTargets.push({ el: el, rect: clamped });
+    }
+
+    function parseCssAlpha(colorStr) {
+      var raw = String(colorStr || "").trim().toLowerCase();
+      if (!raw || raw === "transparent") {
+        return 0;
+      }
+      var slashMatch = raw.match(/rgba?\([^/]+\/\s*([0-9.]+%?)\s*\)/);
+      if (slashMatch) {
+        var slashAlpha = slashMatch[1];
+        if (slashAlpha.slice(-1) === "%") {
+          return Math.max(0, Math.min(1, parseFloat(slashAlpha) / 100));
+        }
+        return Math.max(0, Math.min(1, parseFloat(slashAlpha)));
+      }
+      var rgbaMatch = raw.match(/^rgba\(\s*[^,]+,\s*[^,]+,\s*[^,]+,\s*([0-9.]+)\s*\)$/);
+      if (rgbaMatch) {
+        var a = parseFloat(rgbaMatch[1]);
+        return isFinite(a) ? Math.max(0, Math.min(1, a)) : 0;
+      }
+      if (/^rgb\(/.test(raw) || raw.charAt(0) === "#") {
+        return 1;
+      }
+      return 1;
+    }
+
+    function rectsOverlap(a, b) {
+      return (
+        a.x < b.x + b.width &&
+        a.x + a.width > b.x &&
+        a.y < b.y + b.height &&
+        a.y + a.height > b.y
+      );
+    }
+
+    var secretKeywordRe = /(password|passcode|secret|token|\bpin\b|\botp\b|api[_ -]?key|auth[_ -]?code)/i;
+    var financialKeywordRe = /(card.?number|credit.?card|debit.?card|\bcvv\b|\bcvc\b|security.?code|expir|\biban\b|routing.?number|account.?number|billing)/i;
+    var piiKeywordRe = /(e-?mail|phone|mobile|\bssn\b|social.?security|national.?id|passport|tax.?id|\bdob\b|birth|address|street|postal|\bzip\b)/i;
+    var emailValueRe = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/;
+    var ssnValueRe = /\b\d{3}-\d{2}-\d{4}\b/;
+    var cardValueRe = /\b(?:\d[ -]*?){13,19}\b/;
+    var phoneValueRe = /(?:\+\d{1,3}[\s.-]?)?\(?\d{3}\)?[\s.-]?\d{3}[\s.-]?\d{4}/;
+
+    function scanRoot(rootNode, depth) {
+      if (!rootNode || depth > 6 || typeof rootNode.querySelectorAll !== "function") {
+        return;
+      }
+      // 1. Notifications / toasts / banners
+      Array.prototype.slice.call(
+        rootNode.querySelectorAll(
+          "[role='alert'],[role='status'],[aria-live='polite'],[aria-live='assertive']," +
+          ".toast,.snackbar,.notification,.alert,[class*='toast' i],[class*='banner' i],[class*='notification' i],[class*='snackbar' i]"
+        )
+      ).forEach(function (el) {
+        pushRegion(el, "notification");
+      });
+
+      // 2. Inputs, fields & semantic PII/financial/secret attributes
+      Array.prototype.slice.call(
+        rootNode.querySelectorAll("input,textarea,select,[contenteditable='true'],td,th,dd")
+      ).forEach(function (el) {
+        if (hasHiddenOrInertAncestor(el)) {
+          return;
+        }
+        var tag = el.tagName ? el.tagName.toLowerCase() : "";
+        var inputType = tag === "input" ? normalizedText(el.getAttribute("type") || "text").toLowerCase() : "";
+        var auto = normalizedText(el.getAttribute("autocomplete")).toLowerCase();
+        var hint = [
+          el.getAttribute("name"),
+          el.getAttribute("id"),
+          el.getAttribute("placeholder"),
+          el.getAttribute("aria-label"),
+          getLabel(el)
+        ].filter(Boolean).join(" ");
+
+        if (
+          inputType === "password" ||
+          auto.indexOf("password") !== -1 ||
+          auto === "one-time-code" ||
+          secretKeywordRe.test(hint)
+        ) {
+          pushRegion(el, "password_secret");
+        } else if (auto.indexOf("cc-") === 0 || financialKeywordRe.test(hint)) {
+          pushRegion(el, "financial");
+        } else if (
+          inputType === "email" ||
+          inputType === "tel" ||
+          piiKeywordRe.test(hint) ||
+          tag === "td"
+        ) {
+          var fieldText = tag === "td" ? normalizedText(el.textContent) : (
+            normalizedText(el.value) + " " + normalizedText(el.textContent)
+          );
+          if (
+            inputType === "email" ||
+            inputType === "tel" ||
+            piiKeywordRe.test(hint) ||
+            emailValueRe.test(fieldText) ||
+            ssnValueRe.test(fieldText) ||
+            phoneValueRe.test(fieldText) ||
+            cardValueRe.test(fieldText)
+          ) {
+            pushRegion(el, cardValueRe.test(fieldText) ? "financial" : "pii");
+          }
+        }
+
+        // Capture non-password text/value candidates for local Python-side SecretRedactor matching
+        if (inputType !== "password" && textCandidates.length < 400) {
+          var rawCandidate = normalizedText(el.value || el.textContent).slice(0, 300);
+          var clamped = clampViewportRect(el.getBoundingClientRect());
+          if (rawCandidate && clamped) {
+            textCandidates.push({ rect: clamped, text: rawCandidate });
+          }
+        }
+      });
+
+      // 3. Visible text pattern scan + nested frames/shadow roots + uninspectable surfaces
+      Array.prototype.slice.call(rootNode.querySelectorAll("*")).forEach(function (node) {
+        if (hasHiddenOrInertAncestor(node)) {
+          return;
+        }
+        var tag = node.tagName ? node.tagName.toLowerCase() : "";
+        if (
+          node.children &&
+          node.children.length === 0 &&
+          tag !== "script" &&
+          tag !== "style"
+        ) {
+          var txt = normalizedText(node.textContent);
+          if (txt) {
+            if (cardValueRe.test(txt)) {
+              pushRegion(node, "financial");
+            } else if (emailValueRe.test(txt) || ssnValueRe.test(txt) || phoneValueRe.test(txt)) {
+              pushRegion(node, "pii");
+            }
+            if (textCandidates.length < 400) {
+              var candRect = clampViewportRect(node.getBoundingClientRect());
+              if (candRect) {
+                textCandidates.push({ rect: candRect, text: txt.slice(0, 300) });
+              }
+            }
+          }
+        }
+
+        if (node.shadowRoot) {
+          scanRoot(node.shadowRoot, depth + 1);
+        } else if (tag.indexOf("-") !== -1) {
+          var hostRect = clampViewportRect(node.getBoundingClientRect());
+          if (hostRect && node.children.length === 0 && !normalizedText(node.textContent)) {
+            uninspectableRegions.push({
+              kind: "closed_shadow_host",
+              rect: hostRect
+            });
+          }
+        }
+
+        if (tag === "iframe" || tag === "frame") {
+          var frameRect = clampViewportRect(node.getBoundingClientRect());
+          var frameDoc = null;
+          try {
+            frameDoc = node.contentDocument || null;
+          } catch (err) {
+            frameDoc = null;
+          }
+          if (frameDoc && frameDoc.documentElement) {
+            scanRoot(frameDoc, depth + 1);
+          } else if (frameRect) {
+            uninspectableRegions.push({
+              kind: "cross_origin_iframe",
+              rect: frameRect
+            });
+          }
+        }
+
+        if (
+          depth === 0 &&
+          tag &&
+          ["html", "body", "head", "script", "style", "header", "nav", "main", "footer"].indexOf(tag) === -1
+        ) {
+          overlayCandidates.push(node);
+        }
+      });
+    }
+
+    scanRoot(document, 0);
+
+    overlayCandidates.forEach(function (node) {
+      var tag = node.tagName ? node.tagName.toLowerCase() : "";
+      if (
+        typeof node.matches === "function" &&
+        node.matches(
+          "[role='dialog'],[aria-modal='true'],dialog[open]," +
+          "[role='alert'],[role='status'],[aria-live='polite'],[aria-live='assertive']," +
+          ".toast,.snackbar,.notification,.alert,[class*='toast' i],[class*='banner' i],[class*='notification' i],[class*='snackbar' i]"
+        )
+      ) {
+        return;
+      }
+      var style = window.getComputedStyle(node);
+      var position = String(style.position || "").toLowerCase();
+      if (position !== "fixed" && position !== "sticky" && position !== "absolute") {
+        return;
+      }
+      var zIndex = parseInt(style.zIndex, 10);
+      if (!isFinite(zIndex) || zIndex < 100) {
+        return;
+      }
+      var opacity = parseFloat(style.opacity || "1");
+      if (!isFinite(opacity) || opacity < 0.8) {
+        return;
+      }
+      var overlayRect = clampViewportRect(node.getBoundingClientRect());
+      if (!overlayRect || overlayRect.width < 60 || overlayRect.height < 60) {
+        return;
+      }
+      var bgAlpha = parseCssAlpha(style.backgroundColor);
+      var hasBgImage = Boolean(style.backgroundImage && style.backgroundImage !== "none");
+      var isPluginOrMedia = tag === "object" || tag === "embed" || tag === "video";
+      var isCanvas = tag === "canvas";
+      if (bgAlpha < 0.8 && !hasBgImage && !isPluginOrMedia && !isCanvas) {
+        return;
+      }
+      var occludesSensitive = sensitiveTargets.some(function (target) {
+        return (
+          rectsOverlap(overlayRect, target.rect) &&
+          !node.contains(target.el) &&
+          !target.el.contains(node)
+        );
+      });
+      if (isCanvas) {
+        if (occludesSensitive) {
+          uninspectableRegions.push({
+            kind: "opaque_overlay",
+            reason: "opaque_overlay",
+            rect: overlayRect
+          });
+        }
+        return;
+      }
+      var isEmptyFloatingLayer = node.children.length === 0 && !normalizedText(node.textContent);
+      if (isPluginOrMedia || isEmptyFloatingLayer || occludesSensitive) {
+        uninspectableRegions.push({
+          kind: "opaque_overlay",
+          reason: "opaque_overlay",
+          rect: overlayRect
+        });
+      }
+    });
+    return {
+      viewport: {
+        width: vw,
+        height: vh,
+        dpr: dpr,
+        scroll_x: Number(window.scrollX || 0),
+        scroll_y: Number(window.scrollY || 0)
+      },
+      regions: regions,
+      text_candidates: textCandidates,
+      uninspectable_regions: uninspectableRegions
+    };
+  }
+
   function distill() {
     var elements = [];
     var seenKeys = {};
     var closedShadowHosts = [];
     var crossOriginIframes = [];
     var virtualizedContainers = detectVirtualizedContainers(document);
+    var visualControls = [];
+    var seenVisual = {};
 
     function evaluateInDoc(doc, xpath) {
       try {
@@ -1163,6 +1507,8 @@
         });
       });
 
+      collectVisualControls(rootNode, contextChain, visualControls, seenVisual);
+
       // Traverse nested open Shadow Roots and same-origin iframes (depth cap 6)
       if (contextChain.length >= 6) {
         return;
@@ -1251,7 +1597,8 @@
       elements: elements,
       closed_shadow_hosts: closedShadowHosts,
       cross_origin_iframes: crossOriginIframes,
-      virtualized_containers: virtualizedContainers
+      virtualized_containers: virtualizedContainers,
+      visual_controls: visualControls
     };
   }
 
@@ -1333,7 +1680,8 @@
     distill: distill,
     installMutationObserver: installMutationObserver,
     readMutationSignal: readMutationSignal,
-    readVirtualizedRows: readVirtualizedRows
+    readVirtualizedRows: readVirtualizedRows,
+    extractSensitiveRegions: extractSensitiveRegions
   };
 
   installNavigationProtection();

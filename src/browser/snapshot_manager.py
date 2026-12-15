@@ -55,6 +55,7 @@ class SnapshotManager:
         closed_shadow_hosts: Iterable[Mapping[str, Any]] | None = None,
         cross_origin_iframes: Iterable[Mapping[str, Any]] | None = None,
         virtualized_containers: Iterable[Mapping[str, Any]] | None = None,
+        visual_controls: Iterable[Mapping[str, Any]] | None = None,
         accessibility_source: str = "js_fallback",
     ) -> str:
         self._counter += 1
@@ -149,6 +150,7 @@ class SnapshotManager:
             "closed_shadow_hosts": [dict(item) for item in (closed_shadow_hosts or [])],
             "cross_origin_iframes": [dict(item) for item in (cross_origin_iframes or [])],
             "virtualized_containers": [dict(item) for item in (virtualized_containers or [])],
+            "visual_controls": [dict(item) for item in (visual_controls or [])],
             "accessibility_source": accessibility_source,
         }
         return snapshot_id

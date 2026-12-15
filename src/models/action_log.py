@@ -108,6 +108,22 @@ class TokenTelemetry(BaseModel):
     retry_tokens: int = Field(default=0, ge=0)
 
 
+class VisualRedactionRecord(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    turn: int = Field(default=1, ge=1)
+    trigger_reason: str = Field(min_length=1)
+    outcome: Literal[
+        "redacted_and_sent",
+        "blocked_fail_closed",
+        "no_vision_client",
+        "budget_exhausted",
+    ]
+    blocked_reason: str | None = None
+    masked_region_count: int = Field(default=0, ge=0)
+    timestamp: datetime
+
+
 class WorkflowExecutionLog(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -120,4 +136,7 @@ class WorkflowExecutionLog(BaseModel):
     token_telemetry: TokenTelemetry = Field(default_factory=TokenTelemetry)
     model_transitions: list[ModelTransitionRecord] = Field(default_factory=list)
     approvals: list[ApprovalRecord] = Field(default_factory=list)
+    visual_fallback_invocations: int = Field(default=0, ge=0)
+    visual_trigger_reasons: list[str] = Field(default_factory=list)
+    visual_redaction_outcomes: list[VisualRedactionRecord] = Field(default_factory=list)
     workflow_id: str | None = None
