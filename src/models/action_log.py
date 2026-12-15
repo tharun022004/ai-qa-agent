@@ -29,6 +29,11 @@ class VerifiedActionStep(BaseModel):
     error_reason: str | None = None
     value_ref: str | None = None
     value: str | None = None
+    reconciliation_outcome: Literal[
+        "CONFIRMED_COMPLETED",
+        "CONFIRMED_NOT_EXECUTED",
+        "UNKNOWN",
+    ] | None = None
 
 
 class AssertionRecord(BaseModel):
@@ -54,6 +59,18 @@ class AssertionRecord(BaseModel):
     error_reason: str | None = None
 
 
+class ModelTransitionRecord(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    turn: int = Field(default=1, ge=1)
+    from_model: str = Field(min_length=1)
+    to_model: str = Field(min_length=1)
+    reason: str = Field(min_length=1)
+    http_status: int | None = None
+    retry_count: int = Field(default=0, ge=0)
+    timestamp: datetime
+
+
 class TokenTelemetry(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -73,4 +90,5 @@ class WorkflowExecutionLog(BaseModel):
     steps: list[VerifiedActionStep] = Field(default_factory=list)
     assertions: list[AssertionRecord] = Field(default_factory=list)
     token_telemetry: TokenTelemetry = Field(default_factory=TokenTelemetry)
+    model_transitions: list[ModelTransitionRecord] = Field(default_factory=list)
     workflow_id: str | None = None

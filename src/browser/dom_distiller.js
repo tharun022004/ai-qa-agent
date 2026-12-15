@@ -27,16 +27,78 @@
   function hasHiddenOrInertAncestor(element) {
     var node = element;
     while (node && node !== document.documentElement) {
-      if (node.hidden || node.inert) {
+      if (node.hidden || node.inert || node.getAttribute("aria-hidden") === "true") {
         return true;
       }
       var nodeStyle = window.getComputedStyle(node);
-      if (nodeStyle.display === "none" || nodeStyle.visibility === "hidden" || nodeStyle.visibility === "collapse") {
+      if (
+        nodeStyle.display === "none" ||
+        nodeStyle.visibility === "hidden" ||
+        nodeStyle.visibility === "collapse" ||
+        parseFloat(nodeStyle.opacity || "1") === 0
+      ) {
         return true;
       }
       node = node.parentElement;
     }
     return false;
+  }
+
+  function isVisibleModalContainer(modal) {
+    if (!modal || modal.nodeType !== 1) {
+      return false;
+    }
+    if (hasHiddenOrInertAncestor(modal)) {
+      return false;
+    }
+    var style = window.getComputedStyle(modal);
+    if (
+      style.display === "none" ||
+      style.visibility === "hidden" ||
+      style.visibility === "collapse" ||
+      parseFloat(style.opacity || "1") === 0
+    ) {
+      return false;
+    }
+    var rect = modal.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) {
+      return false;
+    }
+    var overlapsViewport = (
+      rect.right > 0 &&
+      rect.bottom > 0 &&
+      rect.left < window.innerWidth &&
+      rect.top < window.innerHeight
+    );
+    return overlapsViewport;
+  }
+
+  function getActiveModalRoots(interactableElements) {
+    var modalNodes = Array.prototype.slice.call(
+      document.querySelectorAll("[role='dialog'],[aria-modal='true'],dialog[open]")
+    );
+    return modalNodes.filter(function (modal) {
+      if (!isVisibleModalContainer(modal)) {
+        return false;
+      }
+      return interactableElements.some(function (element) {
+        return modal.contains(element);
+      });
+    });
+  }
+
+  function getStateFlags(element, activeModalRoots) {
+    var inModal = activeModalRoots.some(function (modal) {
+      return modal.contains(element);
+    });
+    return {
+      checked: Boolean(element.checked) || element.getAttribute("aria-checked") === "true",
+      selected: Boolean(element.selected) || element.getAttribute("aria-selected") === "true",
+      expanded: element.getAttribute("aria-expanded") === "true",
+      in_modal: inModal,
+      required: Boolean(element.required) || element.getAttribute("aria-required") === "true",
+      disabled: Boolean(element.disabled) || element.getAttribute("aria-disabled") === "true"
+    };
   }
 
   function getRole(element) {
@@ -720,13 +782,14 @@
         "[role='checkbox'],[role='option'],[role='combobox'],[contenteditable='true']"
       )
     );
+    var interactableCandidates = candidates.filter(function (element) {
+      return isInteractable(element);
+    });
+    var activeModalRoots = getActiveModalRoots(interactableCandidates);
     var elements = [];
     var seenLocators = {};
 
-    candidates.forEach(function (element) {
-      if (!isInteractable(element)) {
-        return;
-      }
+    interactableCandidates.forEach(function (element) {
       var rect = element.getBoundingClientRect();
       var obstruction = getObstruction(element, rect);
       var locator = buildLocator(element);
@@ -738,6 +801,7 @@
       }
       seenLocators[locator.value] = true;
       var accessibleName = getLabel(element);
+      var stateFlags = getStateFlags(element, activeModalRoots);
       elements.push({
         id: elements.length,
         tag: element.tagName.toLowerCase(),
@@ -765,7 +829,13 @@
         visible: true,
         enabled: true,
         unobstructed: !obstruction.obstructed,
-        obstruction_reason: obstruction.reason
+        obstruction_reason: obstruction.reason,
+        checked: stateFlags.checked,
+        selected: stateFlags.selected,
+        expanded: stateFlags.expanded,
+        in_modal: stateFlags.in_modal,
+        required: stateFlags.required,
+        disabled: stateFlags.disabled
       });
     });
 

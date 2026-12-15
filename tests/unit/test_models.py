@@ -14,6 +14,7 @@ from config.settings import (
 from src.models.action_log import (
     AssertionRecord,
     LocatorMetadata,
+    ModelTransitionRecord,
     TokenTelemetry,
     VerifiedActionStep,
     WorkflowExecutionLog,
@@ -259,3 +260,60 @@ def test_action_log_and_ir_contracts_validate():
 
     assert log.status == "COMPLETE"
     assert ir.steps[0].locator_ref == "submit_filter"
+
+
+@pytest.mark.parametrize(
+    "actions",
+    [
+        [{"cmd": "click", "id": 0}, {"cmd": "click", "id": 1}],
+        [{"cmd": "select", "id": 0, "value": "A"}, {"cmd": "select", "id": 1, "value": "B"}],
+        [{"cmd": "click", "id": 0}, {"cmd": "select", "id": 1, "value": "B"}],
+    ],
+)
+def test_llm_response_rejects_multiple_state_changing_actions_per_turn(actions):
+    with pytest.raises(ValidationError, match="At most one click or select"):
+        LLMResponse.model_validate({
+            "snapshot_id": "page_001",
+            "proposed_status": "CONTINUE",
+            "actions": actions,
+        })
+
+
+def test_action_log_accepts_model_transitions_and_reconciliation_outcome():
+    locator = LocatorMetadata(
+        type="xpath",
+        value="//*[@id='submit']",
+        stability_score="HIGH",
+        rule_tier=3,
+    )
+    step = VerifiedActionStep(
+        step_id=1,
+        snapshot_id="page_001",
+        page_url="https://staging.example.com/orders",
+        action="click",
+        locator=locator,
+        execution_status="success",
+        verification_status="passed",
+        retry_count=0,
+        timestamp=datetime.now(timezone.utc),
+        reconciliation_outcome="CONFIRMED_COMPLETED",
+    )
+    transition = ModelTransitionRecord(
+        turn=2,
+        from_model="primary-model",
+        to_model="fallback-model",
+        reason="HTTP 429 rate-limit retries exhausted",
+        http_status=429,
+        retry_count=3,
+        timestamp=datetime.now(timezone.utc),
+    )
+    log = WorkflowExecutionLog(
+        execution_id="exec_002",
+        test_name="verify_orders",
+        status="COMPLETE",
+        steps=[step],
+        model_transitions=[transition],
+    )
+
+    assert log.steps[0].reconciliation_outcome == "CONFIRMED_COMPLETED"
+    assert log.model_transitions[0].to_model == "fallback-model"

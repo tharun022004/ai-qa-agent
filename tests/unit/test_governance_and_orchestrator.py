@@ -2033,3 +2033,483 @@ async def test_turn_history_preserves_completed_action_progress(tmp_path):
     assert "completed_steps=[1]" in llm.prompts[1]
     assert "actions=[1:click:success/passed]" in llm.prompts[1]
     assert "gate=Workflow is not ready for completion" in llm.prompts[1]
+
+
+@pytest.mark.asyncio
+async def test_controlled_fallback_records_model_transition_and_receives_ledger(
+    tmp_path,
+    monkeypatch,
+):
+    from urllib.error import HTTPError
+    from io import BytesIO
+    from src.orchestration.llm_client import OpenAICompatibleLLMClient
+
+    prompts_seen = []
+
+    class _FakeHTTPResponse:
+        def __init__(self, body: dict[str, object]) -> None:
+            self.body = body
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return None
+
+        def read(self) -> bytes:
+            return json.dumps(self.body).encode("utf-8")
+
+    def fake_urlopen(request, timeout):
+        payload = json.loads(request.data.decode("utf-8"))
+        model = payload["model"]
+        user_prompt = payload["messages"][1]["content"]
+        prompts_seen.append((model, user_prompt))
+        snapshot_id = user_prompt.splitlines()[0].split(": ", 1)[1]
+        if len(prompts_seen) == 1:
+            return _FakeHTTPResponse({
+                "choices": [{
+                    "message": {
+                        "content": json.dumps({
+                            "snapshot_id": snapshot_id,
+                            "proposed_status": "CONTINUE",
+                            "actions": [{"cmd": "click", "id": 0}],
+                        }),
+                    },
+                }],
+                "usage": {"prompt_tokens": 5, "completion_tokens": 2},
+            })
+        if model == "primary-model":
+            raise HTTPError(
+                "https://api.example.test/v1/chat/completions",
+                429,
+                "quota",
+                {"Retry-After": "120"},
+                BytesIO(b'{"error":{"message":"quota"}}'),
+            )
+        return _FakeHTTPResponse({
+            "choices": [{
+                "message": {
+                    "content": json.dumps({
+                        "snapshot_id": snapshot_id,
+                        "proposed_status": "PROPOSE_DONE",
+                    }),
+                },
+            }],
+            "usage": {"prompt_tokens": 6, "completion_tokens": 2},
+        })
+
+    monkeypatch.setattr("src.orchestration.llm_client.urlopen", fake_urlopen)
+    browser = MockOrchestratorBrowser()
+    snapshot_manager = SnapshotManager()
+    browser.snapshot_manager = snapshot_manager
+    llm = OpenAICompatibleLLMClient(
+        base_url="https://api.example.test/v1",
+        model="primary-model",
+        api_key="test-key",
+        fallback_models=["backup-model"],
+    )
+    progress_events = []
+    orchestrator = make_test_orchestrator(
+        browser,
+        snapshot_manager,
+        ActionLogger("exec_fallback_ledger", "fallback", tmp_path / "action_log.json"),
+        llm,
+    )
+    orchestrator.progress_callback = progress_events.append
+    workflow = WorkflowInput(
+        test_name="fallback ledger",
+        start_url="https://staging.example.com/login",
+        steps=["Sign in"],
+    )
+
+    result = await orchestrator.run(workflow)
+
+    assert result.status == "COMPLETE"
+    assert len(result.model_transitions) == 1
+    assert result.model_transitions[0].from_model == "primary-model"
+    assert result.model_transitions[0].to_model == "backup-model"
+    assert result.model_transitions[0].http_status == 429
+    transition_event = next(
+        e for e in progress_events if e.get("event") == "model_transition"
+    )
+    assert transition_event["to_model"] == "backup-model"
+    fallback_prompt = next(p for m, p in prompts_seen if m == "backup-model")
+    assert "ACTION_LEDGER:" in fallback_prompt
+    assert "CLICK target='Sign In'" in fallback_prompt
+    assert "url_delta=https://staging.example.com/login->https://staging.example.com/orders" in fallback_prompt
+    assert "dom_delta=navigation" in fallback_prompt
+    assert "//@" not in fallback_prompt
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["different_forms", "mutation_mid_batch"])
+async def test_fill_batch_auto_split_aborts_remaining_fills_and_trailing_click(
+    tmp_path,
+    monkeypatch,
+    mode,
+):
+    class BatchBrowser(MockOrchestratorBrowser):
+        def __init__(self):
+            super().__init__()
+            self.fill_calls = []
+            self.click_calls = []
+
+        async def execute_script(self, script, args=None):
+            if "MUTATION_VERSION" in script:
+                return self.mutation_version
+            if "document.evaluate" in script:
+                states = {
+                    "//*[@id='email']": ("input", "textbox", "Email", "form#form-a"),
+                    "//*[@id='note']": (
+                        "input",
+                        "textbox",
+                        "Note",
+                        "form#form-b" if mode == "different_forms" else "form#form-a",
+                    ),
+                    "//*[@id='submit']": ("button", "button", "Submit", "form#form-a"),
+                }
+                locator = next(loc for loc in states if loc in script)
+                tag, role, name, container = states[locator]
+                return {
+                    "count": 1,
+                    "visible": True,
+                    "enabled": True,
+                    "obstructed": False,
+                    "unobstructed": True,
+                    "tag": tag,
+                    "role": role,
+                    "accessible_name": name,
+                    "context_container": container,
+                }
+            return True
+
+        async def extract_dom_snapshot(self):
+            second_form = "form#form-b" if mode == "different_forms" else "form#form-a"
+            elements = [
+                {
+                    "_locator": LocatorMetadata(
+                        type="xpath", value="//*[@id='email']", stability_score="HIGH", rule_tier=3,
+                    ),
+                    "tag": "input", "type": "text", "role": "textbox",
+                    "accessible_name": "Email", "visible_label": "Email",
+                    "context_container": "form#form-a", "match_count": 1,
+                },
+                {
+                    "_locator": LocatorMetadata(
+                        type="xpath", value="//*[@id='note']", stability_score="HIGH", rule_tier=3,
+                    ),
+                    "tag": "input", "type": "text", "role": "textbox",
+                    "accessible_name": "Note", "visible_label": "Note",
+                    "context_container": second_form, "match_count": 1,
+                },
+                {
+                    "_locator": LocatorMetadata(
+                        type="xpath", value="//*[@id='submit']", stability_score="HIGH", rule_tier=3,
+                    ),
+                    "tag": "button", "role": "button",
+                    "accessible_name": "Submit", "visible_label": "Submit",
+                    "context_container": "form#form-a", "match_count": 1,
+                },
+            ]
+            snapshot_id = self.snapshot_manager.create_snapshot(
+                elements,
+                mutation_version=self.mutation_version,
+                current_url=self.current_url,
+            )
+            return (
+                snapshot_id,
+                {"snapshot_id": snapshot_id, "elements": elements},
+                {"prompt": self.snapshot_manager.format_llm_payload(
+                    snapshot_id, goal="Fill form", current_url=self.current_url,
+                )},
+            )
+
+        async def fill(self, by, value, text, timeout_ms=None):
+            self.fill_calls.append(value)
+            if mode == "mutation_mid_batch" and value == "//*[@id='email']":
+                self.mutation_version += 1
+            return "Text entered"
+
+        async def click(self, by, value, timeout_ms=None):
+            self.click_calls.append(value)
+            return "Element clicked"
+
+    monkeypatch.setenv("QA_EMAIL", "qa@example.test")
+    monkeypatch.setenv("QA_NOTE", "hello")
+    browser = BatchBrowser()
+    snapshot_manager = SnapshotManager()
+    browser.snapshot_manager = snapshot_manager
+    llm = SnapshotPlanLLMClient([
+        {
+            "proposed_status": "CONTINUE",
+            "actions": [
+                {"cmd": "fill", "id": 0, "value_ref": "QA_EMAIL"},
+                {"cmd": "fill", "id": 1, "value_ref": "QA_NOTE"},
+                {"cmd": "click", "id": 2},
+            ],
+        },
+        {
+            "proposed_status": "CONTINUE",
+            "actions": [{"cmd": "fill", "id": 1, "value_ref": "QA_NOTE"}],
+        },
+        {
+            "proposed_status": "PROPOSE_DONE",
+            "actions": [{"cmd": "click", "id": 2}],
+        },
+    ])
+    orchestrator = make_test_orchestrator(
+        browser,
+        snapshot_manager,
+        ActionLogger(f"exec_split_{mode}", "split", tmp_path / f"split_{mode}.json"),
+        llm,
+    )
+    orchestrator.max_turns = 3
+    workflow = WorkflowInput(
+        test_name="batch split",
+        start_url="https://staging.example.com/form",
+        steps=["Fill and submit"],
+        value_refs=["QA_EMAIL", "QA_NOTE"],
+    )
+
+    result = await orchestrator.run(workflow)
+
+    assert result.status == "COMPLETE"
+    assert browser.fill_calls == ["//*[@id='email']", "//*[@id='note']"]
+    assert browser.click_calls == ["//*[@id='submit']"]
+    assert len(llm.prompts) == 3
+    assert "Fill batch auto-split" in llm.prompts[1]
+
+
+@pytest.mark.asyncio
+async def test_verifier_reconciliation_priorities_and_submit_click_guardrail():
+    class ProbeBrowser:
+        def __init__(self, responses):
+            self.responses = list(responses)
+            self.url = "https://staging.example.com/checkout"
+
+        async def get_current_url(self):
+            return self.url
+
+        async def execute_script(self, script, args=None):
+            return self.responses.pop(0)
+
+        async def get_element_text(self, by, value, timeout_ms=None):
+            return ""
+
+        async def get_element_attribute(self, by, value, attribute, timeout_ms=None):
+            return ""
+
+    # Tier 1: New transaction ID confirms completion
+    pre = {"supported": True, "url": "https://staging.example.com/checkout", "tx_ids": [], "alerts": [], "records": []}
+    post_tx = {"supported": True, "tx_ids": ["ORD-99123"], "alerts": [], "records": []}
+    res_tx = await Verifier(ProbeBrowser([post_tx])).reconcile_unknown_outcome(
+        {"cmd": "click", "id": 0}, risk="state_changing", pre_state=pre,
+    )
+    assert res_tx.outcome == "CONFIRMED_COMPLETED"
+    assert res_tx.signal_tier == 1
+
+    # Tier 2: Authorized state probe
+    async def api_probe(ctx):
+        return {"outcome": "CONFIRMED_NOT_EXECUTED", "evidence": "api:order_absent"}
+
+    post_empty = {"supported": True, "tx_ids": [], "alerts": [], "records": []}
+    res_api = await Verifier(ProbeBrowser([post_empty]), state_probe=api_probe).reconcile_unknown_outcome(
+        {"cmd": "click", "id": 0}, risk="state_changing", pre_state=pre,
+    )
+    assert res_api.outcome == "CONFIRMED_NOT_EXECUTED"
+    assert res_api.signal_tier == 2
+
+    # Tier 4: Explicit rejection banner -> CONFIRMED_NOT_EXECUTED
+    post_reject = {"supported": True, "tx_ids": [], "alerts": ["Validation failed: card invalid"], "records": []}
+    res_reject = await Verifier(ProbeBrowser([post_reject])).reconcile_unknown_outcome(
+        {"cmd": "click", "id": 0}, risk="state_changing", pre_state=pre,
+    )
+    assert res_reject.outcome == "CONFIRMED_NOT_EXECUTED"
+    assert res_reject.signal_tier == 4
+
+    # Guardrail #1: State-changing submit click with intact form + absent banner -> UNKNOWN (never CONFIRMED_NOT_EXECUTED!)
+    post_intact = {
+        "supported": True, "tx_ids": [], "alerts": [], "records": [],
+        "target_present": True, "live_value": None,
+    }
+    res_guardrail = await Verifier(ProbeBrowser([post_intact])).reconcile_unknown_outcome(
+        {"cmd": "click", "id": 0}, risk="state_changing", pre_state=pre,
+    )
+    assert res_guardrail.outcome == "UNKNOWN"
+
+
+def test_retry_manager_decide_reconciled_policies():
+    manager = RetryManager(max_retries=2)
+    assert manager.decide_reconciled(
+        "state_changing", "dispatched_outcome_unknown", 0, "CONFIRMED_COMPLETED", "timeout",
+    ).allowed is False
+    assert manager.decide_reconciled(
+        "state_changing", "dispatched_outcome_unknown", 0, "CONFIRMED_COMPLETED", "timeout",
+    ).escalation == "CONTINUE"
+    assert manager.decide_reconciled(
+        "state_changing", "dispatched_outcome_unknown", 0, "UNKNOWN", "timeout",
+    ).escalation == "NEED_HUMAN"
+    assert manager.decide_reconciled(
+        "state_changing", "dispatched_outcome_unknown", 0, "CONFIRMED_NOT_EXECUTED", "timeout",
+        idempotent_permitted=False,
+    ).allowed is False
+    assert manager.decide_reconciled(
+        "reversible_ui", "dispatched_outcome_unknown", 0, "CONFIRMED_NOT_EXECUTED", "timeout",
+        idempotent_permitted=True,
+    ).allowed is True
+    assert manager.decide_reconciled(
+        "destructive", "dispatched_outcome_unknown", 0, "CONFIRMED_NOT_EXECUTED", "timeout",
+        idempotent_permitted=True,
+    ).allowed is False
+
+
+@pytest.mark.asyncio
+async def test_orchestrator_reconciles_confirmed_completed_and_retries_confirmed_not_executed(
+    tmp_path,
+):
+    # Case A: submit click times out, reconciled as CONFIRMED_COMPLETED via Tier 1 TXN ID
+    class ReconcileCompletedBrowser(MockOrchestratorBrowser):
+        def __init__(self):
+            super().__init__()
+            self.timed_out = False
+
+        async def execute_script(self, script, args=None):
+            if "data-transaction-id" in script:
+                return {
+                    "supported": True,
+                    "tx_ids": ["TXN-445566"] if self.timed_out else [],
+                    "alerts": [],
+                    "records": [],
+                    "live_value": None,
+                    "target_present": True,
+                }
+            return await super().execute_script(script, args)
+
+        async def click(self, by, value, timeout_ms=None):
+            self.click_count += 1
+            self.timed_out = True
+            raise TimeoutAdapterError("Submit timed out waiting for confirmation")
+
+    browser_a = ReconcileCompletedBrowser()
+    snapshots_a = SnapshotManager()
+    browser_a.snapshot_manager = snapshots_a
+    orchestrator_a = make_test_orchestrator(
+        browser_a,
+        snapshots_a,
+        ActionLogger("exec_reconcile_done", "reconcile done", tmp_path / "done.json"),
+        SnapshotPlanLLMClient([{
+            "proposed_status": "PROPOSE_DONE",
+            "actions": [{"cmd": "click", "id": 0}],
+        }]),
+    )
+    workflow = WorkflowInput(
+        test_name="reconcile done",
+        start_url="https://staging.example.com/checkout",
+        steps=["Submit order"],
+    )
+    result_a = await orchestrator_a.run(workflow)
+
+    assert result_a.status == "COMPLETE"
+    assert browser_a.click_count == 1
+    assert result_a.steps[0].reconciliation_outcome == "CONFIRMED_COMPLETED"
+    assert result_a.steps[0].execution_status == "success"
+
+    # Case B: reversible filter click times out, explicit rejection/not-executed banner -> safe retry succeeds
+    class ReconcileRetryBrowser(MockOrchestratorBrowser):
+        def __init__(self):
+            super().__init__()
+            self.revalidation_state["accessible_name"] = "Filter Pending"
+            self.revalidation_state["context_container"] = "main"
+            self.attempts = 0
+
+        async def extract_dom_snapshot(self):
+            elements = [_planned_button("//*[@id='filter-pending']", "Filter Pending", "Toolbar")]
+            sid = self.snapshot_manager.create_snapshot(
+                elements, mutation_version=self.mutation_version, current_url=self.current_url,
+            )
+            return sid, {"snapshot_id": sid, "elements": elements}, {"prompt": ""}
+
+        async def execute_script(self, script, args=None):
+            if "data-transaction-id" in script:
+                return {
+                    "supported": True,
+                    "tx_ids": [],
+                    "alerts": ["Error: filter request not submitted"] if self.attempts == 1 else [],
+                    "records": [],
+                    "live_value": None,
+                    "target_present": True,
+                }
+            return await super().execute_script(script, args)
+
+        async def click(self, by, value, timeout_ms=None):
+            self.click_count += 1
+            self.attempts += 1
+            if self.attempts == 1:
+                raise TimeoutAdapterError("Filter request timed out")
+            return "Element clicked"
+
+    browser_b = ReconcileRetryBrowser()
+    snapshots_b = SnapshotManager()
+    browser_b.snapshot_manager = snapshots_b
+    orchestrator_b = make_test_orchestrator(
+        browser_b,
+        snapshots_b,
+        ActionLogger("exec_reconcile_retry", "reconcile retry", tmp_path / "retry.json"),
+        SnapshotPlanLLMClient([{
+            "proposed_status": "PROPOSE_DONE",
+            "actions": [{"cmd": "click", "id": 0}],
+        }]),
+    )
+    result_b = await orchestrator_b.run(workflow)
+
+    assert result_b.status == "COMPLETE"
+    assert browser_b.click_count == 2
+    assert result_b.steps[0].retry_count == 1
+    assert result_b.steps[0].execution_status == "success"
+
+
+@pytest.mark.asyncio
+async def test_orchestrator_submit_timeout_with_intact_form_fails_closed_to_need_human(
+    tmp_path,
+):
+    class IntactFormTimeoutBrowser(MockOrchestratorBrowser):
+        async def execute_script(self, script, args=None):
+            if "data-transaction-id" in script:
+                return {
+                    "supported": True,
+                    "tx_ids": [],
+                    "alerts": [],
+                    "records": [],
+                    "live_value": None,
+                    "target_present": True,
+                }
+            return await super().execute_script(script, args)
+
+        async def click(self, by, value, timeout_ms=None):
+            self.click_count += 1
+            raise TimeoutAdapterError("Submit timed out with no banner")
+
+    browser = IntactFormTimeoutBrowser()
+    snapshots = SnapshotManager()
+    browser.snapshot_manager = snapshots
+    orchestrator = make_test_orchestrator(
+        browser,
+        snapshots,
+        ActionLogger("exec_guardrail_1", "guardrail 1", tmp_path / "guardrail1.json"),
+        SnapshotPlanLLMClient([{
+            "proposed_status": "CONTINUE",
+            "actions": [{"cmd": "click", "id": 0}],
+        }]),
+    )
+    workflow = WorkflowInput(
+        test_name="guardrail 1",
+        start_url="https://staging.example.com/checkout",
+        steps=["Submit order"],
+    )
+
+    result = await orchestrator.run(workflow)
+
+    assert result.status == "NEED_HUMAN"
+    assert browser.click_count == 1
+    assert result.steps[0].retry_count == 0
+    assert result.steps[0].reconciliation_outcome == "UNKNOWN"

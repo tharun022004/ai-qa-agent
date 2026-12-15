@@ -14,7 +14,7 @@ from src.browser.mcp_client import (
 from src.browser.snapshot_manager import SnapshotManager
 from src.execution.action_logger import ActionLogger
 from src.execution.completion_gate import CompletionGate
-from src.execution.policy_engine import PolicyEngine
+from src.execution.policy_engine import PolicyEngine, PolicyViolationError
 from src.execution.retry_manager import RetryManager
 from src.execution.verifier import Verifier
 from src.models.action_log import (
@@ -24,6 +24,7 @@ from src.models.action_log import (
 )
 from src.models.llm_contract import LLMResponse
 from src.models.workflow import WorkflowInput
+from src.orchestration.history_manager import HistoryManager
 from src.orchestration.llm_client import LLMClient
 
 
@@ -41,6 +42,7 @@ class Orchestrator:
         llm_client: LLMClient,
         max_turns: int = 20,
         progress_callback: Callable[[dict[str, Any]], Any] | None = None,
+        history_manager: HistoryManager | None = None,
     ) -> None:
         self.browser = browser
         self.snapshot_manager = snapshot_manager
@@ -53,6 +55,9 @@ class Orchestrator:
         self.llm_client = llm_client
         self.max_turns = max_turns
         self.progress_callback = progress_callback
+        self.history_manager = history_manager or HistoryManager(
+            redactor=self.policy_engine.redactor,
+        )
         self._history: list[str] = []
         self._telemetry = TokenTelemetry()
         self._executed_step_ids: set[int] = set()
@@ -61,6 +66,12 @@ class Orchestrator:
         self._passed_assertion_count = 0
         self._unresolved_errors = False
         self._need_human = False
+        self._pinned_model: str | None = getattr(
+            llm_client,
+            "pinned_model",
+            getattr(llm_client, "model", None),
+        )
+        self._active_model: str | None = self._pinned_model
 
     async def _emit_progress(self, event: str, **details: Any) -> None:
         if self.progress_callback is None:
@@ -70,9 +81,7 @@ class Orchestrator:
             await result
 
     def _history_prompt(self) -> str:
-        if not self._history:
-            return ""
-        return "\n".join(f"- {item}" for item in self._history[-5:])
+        return self.history_manager.format_prompt_history()
 
     def _record_turn_history(
         self,
@@ -98,20 +107,113 @@ class Orchestrator:
         if len(recent_assertions) > 6:
             assertion_summaries.append(f"+{len(recent_assertions) - 6} more")
 
-        completed_steps = sorted(self._executed_step_ids)
-        if len(completed_steps) > 20:
-            completed_summary = f"{completed_steps[:20]} (+{len(completed_steps) - 20} more)"
-        else:
-            completed_summary = str(completed_steps)
-        entry = (
-            f"Turn {turn + 1}: {proposed_status}; "
-            f"completed_steps={completed_summary}; "
-            f"passed_assertions={len(self._passed_assertion_ids)}; "
-            f"actions=[{', '.join(action_summaries)}]; "
-            f"assertions=[{', '.join(assertion_summaries)}]; "
-            f"gate={decision_reason[:200]}"
+        self.history_manager.record_turn(
+            turn=turn,
+            proposed_status=proposed_status,
+            decision_reason=decision_reason,
+            executed_step_ids=self._executed_step_ids,
+            passed_assertion_count=len(self._passed_assertion_ids),
+            action_summaries=action_summaries,
+            assertion_summaries=assertion_summaries,
         )
-        self._history = [*self._history, entry[:1200]][-5:]
+        self._history = self.history_manager.turn_summaries
+
+    @staticmethod
+    def _target_label_from_metadata(metadata: dict[str, Any] | None) -> str:
+        if not metadata:
+            return ""
+        raw = (
+            metadata.get("accessible_name")
+            or metadata.get("label")
+            or metadata.get("visible_label")
+            or ""
+        )
+        return " ".join(str(raw).split())[:100]
+
+    def _check_fill_batch_eligibility(
+        self,
+        actions: list[Any],
+        planned_targets: dict[int, dict[str, Any]],
+        active_snapshot_id: str,
+    ) -> tuple[bool, str | None]:
+        fill_indices = [
+            idx for idx, act in enumerate(actions)
+            if getattr(act, "cmd", None) == "fill"
+        ]
+        if len(fill_indices) < 2:
+            return True, None
+
+        expected_span = list(range(fill_indices[0], fill_indices[-1] + 1))
+        if fill_indices != expected_span or fill_indices[0] > 0:
+            non_fill_before_or_between = [
+                getattr(actions[idx], "cmd", None)
+                for idx in range(0, fill_indices[-1] + 1)
+                if idx not in fill_indices
+                and not str(getattr(actions[idx], "cmd", "")).startswith("assert_")
+            ]
+            if non_fill_before_or_between or fill_indices != expected_span:
+                return (
+                    False,
+                    "Fill batch auto-split: non-fill operations interleaved with fill batch",
+                )
+
+        seen_ids: set[int] = set()
+        seen_locators: set[str] = set()
+        form_scopes: set[str] = set()
+        for idx in fill_indices:
+            act = actions[idx]
+            elem_id = int(getattr(act, "id", -1))
+            if elem_id in seen_ids:
+                return (
+                    False,
+                    "Fill batch auto-split: duplicate target element ID in batch",
+                )
+            seen_ids.add(elem_id)
+
+            metadata = planned_targets.get(elem_id) or {}
+            if metadata.get("dependent_field") or metadata.get("triggers_navigation"):
+                return (
+                    False,
+                    "Fill batch auto-split: field dependency or navigation risk detected",
+                )
+            match_count = int(metadata.get("match_count", 0) or 0)
+            if match_count and match_count != 1:
+                return (
+                    False,
+                    "Fill batch auto-split: target element is not uniquely identifiable",
+                )
+            locator_meta = metadata.get("locator")
+            locator_value = (
+                locator_meta.value
+                if isinstance(locator_meta, LocatorMetadata)
+                else (locator_meta.get("value") if isinstance(locator_meta, dict) else None)
+            )
+            if not locator_value:
+                locator_value = self.snapshot_manager.lookup(
+                    active_snapshot_id,
+                    elem_id,
+                ).value
+            if locator_value in seen_locators:
+                return (
+                    False,
+                    "Fill batch auto-split: duplicate target locator in batch",
+                )
+            seen_locators.add(locator_value)
+
+            container = str(metadata.get("context_container") or "").strip().lower()
+            if not container.startswith("form"):
+                return (
+                    False,
+                    "Fill batch auto-split: fill batch requires an explicit shared form scope",
+                )
+            form_scopes.add(container)
+
+        if len(form_scopes) != 1:
+            return (
+                False,
+                "Fill batch auto-split: fill targets span different form scopes",
+            )
+        return True, None
 
     def _sanitize_error_reason(self, message: str) -> str:
         sanitized = self.policy_engine.redactor.redact(message)
@@ -488,7 +590,7 @@ class Orchestrator:
     async def _propose(
         self,
         prompt: str,
-    ) -> tuple[LLMResponse, int, int, str | None]:
+    ) -> tuple[LLMResponse, int, int, str | None, tuple[dict[str, Any], ...]]:
         result = await self.llm_client.propose(prompt)
         if hasattr(result, "response"):
             return (
@@ -496,6 +598,7 @@ class Orchestrator:
                 int(result.input_tokens),
                 int(result.output_tokens),
                 getattr(result, "model", None),
+                tuple(getattr(result, "transitions", ()) or ()),
             )
         if isinstance(result, tuple):
             response, usage = result
@@ -505,9 +608,10 @@ class Orchestrator:
                     int(usage.get("input_tokens", 0)),
                     int(usage.get("output_tokens", 0)),
                     None,
+                    (),
                 )
         if isinstance(result, LLMResponse):
-            return result, 0, 0, None
+            return result, 0, 0, None, ()
         raise ValueError("LLMClient returned an unsupported result")
 
     async def run(self, workflow: WorkflowInput) -> WorkflowExecutionLog:
@@ -537,6 +641,7 @@ class Orchestrator:
             workflow_step_index = 0
             previous_stagnant_done_reason: str | None = None
             stagnant_done_count = 0
+            next_turn_is_retry = False
 
             for turn in range(self.max_turns):
                 await self._emit_progress(
@@ -554,7 +659,9 @@ class Orchestrator:
                     goal=workflow.steps[workflow_step_index],
                     current_url=await self.browser.get_current_url(),
                     history_summary=self._history_prompt(),
+                    retry_turn=next_turn_is_retry,
                 )
+                next_turn_is_retry = False
                 allowed_refs = ", ".join(workflow.value_refs) or "none"
                 prompt = (
                     f"{element_payload}\n"
@@ -570,7 +677,46 @@ class Orchestrator:
                     input_tokens,
                     output_tokens,
                     model_name,
+                    model_transitions,
                 ) = await self._propose(prompt)
+                for transition in model_transitions:
+                    self.action_logger.record_model_transition(
+                        turn=turn + 1,
+                        from_model=str(transition.get("from_model") or self._active_model or "primary"),
+                        to_model=str(transition.get("to_model") or model_name or "fallback"),
+                        reason=str(transition.get("reason") or "controlled mid-run fallback"),
+                        http_status=transition.get("http_status"),
+                        retry_count=int(transition.get("retry_count", 0) or 0),
+                    )
+                    await self._emit_progress(
+                        "model_transition",
+                        turn=turn + 1,
+                        from_model=transition.get("from_model"),
+                        to_model=transition.get("to_model"),
+                        reason=transition.get("reason"),
+                        http_status=transition.get("http_status"),
+                    )
+                if (
+                    not model_transitions
+                    and model_name
+                    and self._active_model
+                    and model_name != self._active_model
+                ):
+                    self.action_logger.record_model_transition(
+                        turn=turn + 1,
+                        from_model=self._active_model,
+                        to_model=model_name,
+                        reason="controlled mid-run fallback",
+                    )
+                    await self._emit_progress(
+                        "model_transition",
+                        turn=turn + 1,
+                        from_model=self._active_model,
+                        to_model=model_name,
+                        reason="controlled mid-run fallback",
+                    )
+                if model_name:
+                    self._active_model = model_name
                 self._telemetry = TokenTelemetry(
                     input_tokens=self._telemetry.input_tokens + input_tokens,
                     output_tokens=self._telemetry.output_tokens + output_tokens,
@@ -582,6 +728,14 @@ class Orchestrator:
                     active_snapshot_id,
                     allowed_value_refs=workflow.value_refs,
                 )
+                state_changing_actions = [
+                    act for act in response.actions
+                    if getattr(act, "cmd", None) in {"click", "select"}
+                ]
+                if len(state_changing_actions) > 1:
+                    raise PolicyViolationError(
+                        "At most one click or select action is allowed per turn"
+                    )
                 await self._emit_progress(
                     "proposal",
                     turn=turn + 1,
@@ -621,7 +775,16 @@ class Orchestrator:
 
                 step_id = workflow_step_index + 1
                 replan_reason: str | None = None
-                for action in response.actions:
+                fill_batch_eligible, fill_split_reason = self._check_fill_batch_eligibility(
+                    list(response.actions),
+                    planned_targets,
+                    turn_snapshot_id,
+                )
+                fill_executed_in_turn = 0
+                fill_total_in_turn = sum(
+                    1 for act in response.actions if getattr(act, "cmd", None) == "fill"
+                )
+                for action_index, action in enumerate(response.actions):
                     action_dict = action.model_dump()
                     if not action_dict["cmd"].startswith("assert_"):
                         await self._emit_progress(
@@ -648,6 +811,14 @@ class Orchestrator:
                         if replan_reason is not None:
                             break
                         continue
+
+                    if not fill_batch_eligible and fill_executed_in_turn >= 1:
+                        # Guardrail #2: abort remaining fills AND any trailing click/select
+                        replan_reason = (
+                            fill_split_reason
+                            or "Fill batch auto-split; replan remaining actions"
+                        )
+                        break
 
                     planned_element_id = (
                         int(action_dict["id"]) if "id" in action_dict else -1
@@ -676,6 +847,13 @@ class Orchestrator:
                             active_snapshot_id,
                         )
                         if refreshed:
+                            if fill_executed_in_turn >= 1 and fill_total_in_turn >= 2:
+                                # Guardrail #2: prior fill mutated DOM; abort remaining fills AND trailing click/select
+                                replan_reason = (
+                                    "Fill batch auto-split after DOM mutation; "
+                                    "replan remaining actions"
+                                )
+                                break
                             element_id = self.snapshot_manager.find_matching_element_id(
                                 active_snapshot_id,
                                 original_metadata,
@@ -723,6 +901,17 @@ class Orchestrator:
                                 exc,
                                 action=action_dict["cmd"],
                             )
+                            self.history_manager.record_action(
+                                turn=turn + 1,
+                                step_id=step_id,
+                                action=action_dict["cmd"],
+                                target_label=self._target_label_from_metadata(metadata),
+                                item_context=str((metadata or {}).get("item_context") or ""),
+                                url_before=self.snapshot_manager.get_snapshot(active_snapshot_id).get("current_url", ""),
+                                url_after=self.snapshot_manager.get_snapshot(active_snapshot_id).get("current_url", ""),
+                                dom_delta="unchanged",
+                                outcome="skipped",
+                            )
                             status = "NEED_HUMAN"
                             break
 
@@ -733,8 +922,15 @@ class Orchestrator:
                         action_page_url = self.snapshot_manager.get_snapshot(
                             action_snapshot_id
                         ).get("current_url", "")
+                        pre_mutation_version = await self._live_mutation_version()
+                        pre_reconciliation_state = (
+                            await self.verifier.capture_reconciliation_baseline(
+                                locator=locator.value if locator is not None else None,
+                            )
+                        )
                         navigation_refreshed = False
                         dispatch_state = "never_dispatched"
+                        expected_non_secret_value: str | None = None
                         try:
                             action_page_url = await self.browser.get_current_url()
                             cmd = action_dict["cmd"]
@@ -748,6 +944,7 @@ class Orchestrator:
                                 secret = self.policy_engine.resolve_secret(
                                     action_dict["value_ref"]
                                 )
+                                expected_non_secret_value = secret
                                 dispatch_state = "dispatched_outcome_unknown"
                                 interaction_result = await self.browser.fill(
                                     "xpath",
@@ -761,6 +958,7 @@ class Orchestrator:
                                     )
                                 else:
                                     value = action_dict["value"]
+                                expected_non_secret_value = value
                                 dispatch_state = "dispatched_outcome_unknown"
                                 interaction_result = await self.browser.execute_script(
                                     "return (function(xpath,value){"
@@ -797,6 +995,16 @@ class Orchestrator:
                             execution = await self.verifier.verify_execution(interaction_result)
                             if not execution.passed:
                                 raise RuntimeError(execution.reason)
+                            post_mutation_version = await self._live_mutation_version()
+                            dom_delta = (
+                                "navigation"
+                                if navigation_refreshed
+                                else (
+                                    f"mutated(v{pre_mutation_version}->v{post_mutation_version})"
+                                    if post_mutation_version != pre_mutation_version
+                                    else "unchanged"
+                                )
+                            )
                             if locator is not None:
                                 self.action_logger.record_step(
                                     step_id=step_id,
@@ -814,7 +1022,20 @@ class Orchestrator:
                                         else None
                                     ),
                                 )
+                            self.history_manager.record_action(
+                                turn=turn + 1,
+                                step_id=step_id,
+                                action=cmd,
+                                target_label=self._target_label_from_metadata(metadata),
+                                item_context=str((metadata or {}).get("item_context") or ""),
+                                url_before=action_page_url,
+                                url_after=destination_url,
+                                dom_delta=dom_delta,
+                                outcome="success/passed",
+                            )
                             self._executed_step_ids.add(step_id)
+                            if cmd == "fill":
+                                fill_executed_in_turn += 1
                             await self._emit_progress(
                                 "step",
                                 step_id=step_id,
@@ -823,19 +1044,19 @@ class Orchestrator:
                             )
                             break
                         except Exception as exc:
-                            if not navigation_refreshed:
-                                destination_url = await self.browser.get_current_url()
-                                if destination_url != action_page_url:
-                                    self.policy_engine.validate_domain(destination_url)
-                                    await self._wait_for_page_settle()
-                                    await self._after_transition_validate()
-                                    self.snapshot_manager.invalidate_snapshot(
-                                        action_snapshot_id,
-                                        "navigation",
-                                    )
-                                    active_snapshot_id, payload, prompt_data = (
-                                        await self._refresh_snapshot()
-                                    )
+                            destination_url = await self.browser.get_current_url()
+                            if not navigation_refreshed and destination_url != action_page_url:
+                                self.policy_engine.validate_domain(destination_url)
+                                await self._wait_for_page_settle()
+                                await self._after_transition_validate()
+                                self.snapshot_manager.invalidate_snapshot(
+                                    action_snapshot_id,
+                                    "navigation",
+                                )
+                                active_snapshot_id, payload, prompt_data = (
+                                    await self._refresh_snapshot()
+                                )
+                                navigation_refreshed = True
                             if isinstance(
                                 exc,
                                 (
@@ -851,13 +1072,93 @@ class Orchestrator:
                                     else "dispatched_outcome_confirmed"
                                 )
                             category = self.retry_manager.classify_error(exc)
-                            decision = self.retry_manager.decide(
-                                risk,
-                                dispatch_state,
-                                retry_count,
-                                exc,
-                                category,
-                            )
+                            reconciliation_outcome: str | None = None
+                            if dispatch_state == "dispatched_outcome_unknown":
+                                reconciliation = await self.verifier.reconcile_unknown_outcome(
+                                    action_dict,
+                                    risk=risk,
+                                    pre_state=pre_reconciliation_state,
+                                    locator=locator.value if locator is not None else None,
+                                    expected_value=expected_non_secret_value,
+                                    metadata=metadata,
+                                )
+                                reconciliation_outcome = reconciliation.outcome
+                                if reconciliation.outcome == "CONFIRMED_COMPLETED":
+                                    post_mutation_version = await self._live_mutation_version()
+                                    dom_delta = (
+                                        "navigation"
+                                        if navigation_refreshed
+                                        else (
+                                            f"mutated(v{pre_mutation_version}->v{post_mutation_version})"
+                                            if post_mutation_version != pre_mutation_version
+                                            else "unchanged"
+                                        )
+                                    )
+                                    if locator is not None:
+                                        self.action_logger.record_step(
+                                            step_id=step_id,
+                                            snapshot_id=action_snapshot_id,
+                                            page_url=action_page_url,
+                                            action=action_dict["cmd"],
+                                            locator=locator,
+                                            execution_status="success",
+                                            verification_status="passed",
+                                            retry_count=retry_count,
+                                            value_ref=action_dict.get("value_ref"),
+                                            value=(
+                                                action_dict.get("value")
+                                                if action_dict["cmd"] == "select"
+                                                else None
+                                            ),
+                                            reconciliation_outcome="CONFIRMED_COMPLETED",
+                                        )
+                                    self.history_manager.record_action(
+                                        turn=turn + 1,
+                                        step_id=step_id,
+                                        action=action_dict["cmd"],
+                                        target_label=self._target_label_from_metadata(metadata),
+                                        item_context=str((metadata or {}).get("item_context") or ""),
+                                        url_before=action_page_url,
+                                        url_after=destination_url,
+                                        dom_delta=dom_delta,
+                                        outcome="reconciled:CONFIRMED_COMPLETED",
+                                        reconciliation_outcome="CONFIRMED_COMPLETED",
+                                    )
+                                    self._executed_step_ids.add(step_id)
+                                    if action_dict["cmd"] == "fill":
+                                        fill_executed_in_turn += 1
+                                    await self._emit_progress(
+                                        "step",
+                                        step_id=step_id,
+                                        action=action_dict["cmd"],
+                                        status="PASSED",
+                                        reconciliation_outcome="CONFIRMED_COMPLETED",
+                                    )
+                                    break
+                                idempotent_permitted = (
+                                    self.policy_engine.is_idempotent_retry_permitted(
+                                        action_dict,
+                                        metadata,
+                                        reconciliation.outcome,
+                                    )
+                                )
+                                decision = self.retry_manager.decide_reconciled(
+                                    risk,
+                                    dispatch_state,
+                                    retry_count,
+                                    reconciliation.outcome,
+                                    exc,
+                                    category,
+                                    idempotent_permitted=idempotent_permitted,
+                                )
+                            else:
+                                decision = self.retry_manager.decide(
+                                    risk,
+                                    dispatch_state,
+                                    retry_count,
+                                    exc,
+                                    category,
+                                )
                             if decision.allowed:
                                 retry_count += 1
                                 self._telemetry.retry_tokens += 1
@@ -925,7 +1226,24 @@ class Orchestrator:
                                     retry_count=retry_count,
                                     error_category=category.value,
                                     error_reason=error_reason,
+                                    reconciliation_outcome=reconciliation_outcome,
                                 )
+                            self.history_manager.record_action(
+                                turn=turn + 1,
+                                step_id=step_id,
+                                action=action_dict["cmd"],
+                                target_label=self._target_label_from_metadata(metadata),
+                                item_context=str((metadata or {}).get("item_context") or ""),
+                                url_before=action_page_url,
+                                url_after=destination_url,
+                                dom_delta="navigation" if navigation_refreshed else "unchanged",
+                                outcome=(
+                                    f"reconciled:{reconciliation_outcome}"
+                                    if reconciliation_outcome
+                                    else "failed"
+                                ),
+                                reconciliation_outcome=reconciliation_outcome,
+                            )
                             await self._emit_progress(
                                 "step",
                                 step_id=step_id,
@@ -933,14 +1251,35 @@ class Orchestrator:
                                 status="FAILED",
                                 error_category=category.value,
                                 error_reason=error_reason,
+                                reconciliation_outcome=reconciliation_outcome,
                             )
                             break
                     if status in {"NEED_HUMAN", "FAIL"} or replan_reason is not None:
                         break
+                    if (
+                        action_dict["cmd"] in {"click", "select"}
+                        and action_index + 1 < len(response.actions)
+                    ):
+                        remaining_interactions = [
+                            act for act in response.actions[action_index + 1:]
+                            if getattr(act, "cmd", None) in {"click", "fill", "select"}
+                        ]
+                        if remaining_interactions:
+                            self.snapshot_manager.invalidate_snapshot(
+                                active_snapshot_id,
+                                "state-changing action requires snapshot refresh",
+                            )
+                            active_snapshot_id, payload, prompt_data = await self._refresh_snapshot()
+                            replan_reason = (
+                                "Single state-changing action completed; "
+                                "refresh snapshot before further actions"
+                            )
+                            break
 
                 if status in {"NEED_HUMAN", "FAIL"}:
                     break
                 if replan_reason is not None:
+                    next_turn_is_retry = True
                     self._record_turn_history(
                         turn,
                         response.proposed_status,
@@ -976,6 +1315,7 @@ class Orchestrator:
                 if status == "NEED_HUMAN":
                     break
                 if replan_reason is not None:
+                    next_turn_is_retry = True
                     self._record_turn_history(
                         turn,
                         response.proposed_status,

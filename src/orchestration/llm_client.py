@@ -4,7 +4,9 @@ import asyncio
 import json
 import random
 from dataclasses import dataclass
-from typing import Protocol
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
+from typing import Any, Protocol
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
@@ -20,6 +22,7 @@ class LLMResult:
     input_tokens: int = 0
     output_tokens: int = 0
     model: str | None = None
+    transitions: tuple[dict[str, Any], ...] = ()
 
 
 class LLMClient(Protocol):
@@ -35,11 +38,15 @@ class OpenAICompatibleLLMClient:
         timeout_seconds: float = 60.0,
         redactor: SecretRedactor | None = None,
         fallback_models: list[str] | None = None,
+        max_retry_after_seconds: float = 60.0,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.model = model
+        self.pinned_model = model
+        self.active_model = model
         self.api_key = api_key
         self.timeout_seconds = timeout_seconds
+        self.max_retry_after_seconds = max(0.0, float(max_retry_after_seconds))
         self.redactor = redactor or SecretRedactor()
         self.redactor.add(api_key)
         self.fallback_models = list(dict.fromkeys(
@@ -47,6 +54,7 @@ class OpenAICompatibleLLMClient:
             for fallback in (fallback_models or [])
             if fallback and fallback != model
         ))
+        self.model_transitions: list[dict[str, Any]] = []
 
     def _provider_error_message(self, error: HTTPError) -> str:
         try:
@@ -89,9 +97,17 @@ class OpenAICompatibleLLMClient:
             return None
         try:
             seconds = float(header)
+            return seconds if seconds >= 0 else None
+        except (TypeError, ValueError):
+            pass
+        try:
+            parsed = parsedate_to_datetime(str(header))
         except (TypeError, ValueError):
             return None
-        return seconds if seconds >= 0 else None
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        delta = (parsed - datetime.now(timezone.utc)).total_seconds()
+        return max(0.0, delta)
 
     def _request(
         self,
@@ -149,12 +165,34 @@ class OpenAICompatibleLLMClient:
             "assertions: [...], proposed_status: 'CONTINUE') and click the "
             "navigation link on the next turn. Do NOT repeat steps or "
             "assertions that history shows have already executed and passed. "
+            "Propose at most ONE click or select action per turn; multiple "
+            "fill actions may be proposed together only for independent "
+            "fields in the same form. "
             f"JSON Schema: {schema}"
         )
         last_error_message = ""
         last_http_status: int | None = None
+        last_transition_reason = ""
+        ordered_pool = [self.pinned_model, *self.fallback_models]
+        if self.active_model in ordered_pool:
+            start_idx = ordered_pool.index(self.active_model)
+            candidate_models = ordered_pool[start_idx:]
+        else:
+            candidate_models = [self.active_model, *ordered_pool]
+        call_transitions: list[dict[str, Any]] = []
+        previous_model: str | None = None
+        previous_retries = 0
 
-        for model in [self.model, *self.fallback_models]:
+        for model in candidate_models:
+            if previous_model is not None:
+                call_transitions.append({
+                    "from_model": previous_model,
+                    "to_model": model,
+                    "reason": self.redactor.redact(last_transition_reason or "provider unavailable"),
+                    "http_status": last_http_status,
+                    "retry_count": previous_retries,
+                    "timestamp": datetime.now(timezone.utc).isoformat(),
+                })
             rate_limit_retries = 0
             transient_retries = 0
             network_retries = 0
@@ -171,9 +209,17 @@ class OpenAICompatibleLLMClient:
                     last_error_message = self._provider_error_message(exc)
                     if exc.code == 429:
                         retry_after = self._retry_after_seconds(exc)
-                        if retry_after is not None and retry_after > 60:
+                        if (
+                            retry_after is not None
+                            and retry_after > self.max_retry_after_seconds
+                        ):
+                            last_transition_reason = (
+                                f"HTTP 429 Retry-After ({retry_after:.1f}s) exceeded "
+                                f"cap ({self.max_retry_after_seconds:.1f}s)"
+                            )
                             break
                         if rate_limit_retries >= 3:
+                            last_transition_reason = "HTTP 429 rate-limit retries exhausted"
                             break
                         if retry_after is None:
                             delay = (
@@ -181,12 +227,13 @@ class OpenAICompatibleLLMClient:
                                 + random.uniform(0, 0.25)
                             )
                         else:
-                            delay = retry_after + 0.5
+                            delay = min(retry_after + 0.5, self.max_retry_after_seconds)
                         rate_limit_retries += 1
                         await self._sleep(delay)
                         continue
                     if exc.code in {502, 503, 504}:
                         if transient_retries >= 2:
+                            last_transition_reason = f"HTTP {exc.code} retries exhausted"
                             break
                         delay = 2 ** (transient_retries + 1)
                         transient_retries += 1
@@ -201,6 +248,7 @@ class OpenAICompatibleLLMClient:
                     sanitized_reason = self.redactor.redact(str(exc.reason))
                     last_error_message = str(sanitized_reason)[:500]
                     if network_retries >= 2:
+                        last_transition_reason = "Network retries exhausted"
                         break
                     delay = 2 ** (network_retries + 1)
                     network_retries += 1
@@ -212,6 +260,8 @@ class OpenAICompatibleLLMClient:
 
             if succeeded:
                 break
+            previous_model = model
+            previous_retries = rate_limit_retries + transient_retries + network_retries
 
         if not succeeded:
             if last_http_status is not None:
@@ -223,6 +273,9 @@ class OpenAICompatibleLLMClient:
                 "LLM request failed after retries and fallback models: "
                 f"{last_error_message or 'network request failed'}"
             ) from None
+
+        self.active_model = model
+        self.model_transitions.extend(call_transitions)
 
         content = body["choices"][0]["message"]["content"]
         parsed = json.loads(content)
@@ -240,4 +293,5 @@ class OpenAICompatibleLLMClient:
             input_tokens=int(usage.get("prompt_tokens", 0)),
             output_tokens=int(usage.get("completion_tokens", 0)),
             model=model,
+            transitions=tuple(call_transitions),
         )

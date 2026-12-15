@@ -61,9 +61,11 @@ class PolicyEngine:
         self,
         redactor: SecretRedactor | None = None,
         settings: TrustedSettings | None = None,
+        allow_idempotent_state_changing_retry: bool = False,
     ) -> None:
         self.settings = settings or load_settings()
         self.redactor = redactor or SecretRedactor()
+        self.allow_idempotent_state_changing_retry = allow_idempotent_state_changing_retry
 
     def validate_domain(self, url: str) -> str:
         from urllib.parse import urlparse
@@ -190,6 +192,21 @@ class PolicyEngine:
                 return "read_only"
             return "state_changing"
         return "state_changing"
+
+    def is_idempotent_retry_permitted(
+        self,
+        action: Any,
+        metadata: Mapping[str, Any] | None = None,
+        reconciliation_outcome: str | None = None,
+    ) -> bool:
+        if reconciliation_outcome != "CONFIRMED_NOT_EXECUTED":
+            return False
+        risk = self.classify_action(action, metadata)
+        if risk == "destructive":
+            return False
+        if risk in {"read_only", "reversible_ui"}:
+            return True
+        return bool(self.allow_idempotent_state_changing_retry)
 
     def wrap_untrusted_dom(self, payload: str) -> str:
         if "<html" in payload.lower() or "getpagesource" in payload.lower():

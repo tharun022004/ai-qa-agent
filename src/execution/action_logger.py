@@ -9,6 +9,7 @@ from src.execution.policy_engine import SecretRedactor
 from src.models.action_log import (
     AssertionRecord,
     LocatorMetadata,
+    ModelTransitionRecord,
     TokenTelemetry,
     VerifiedActionStep,
     WorkflowExecutionLog,
@@ -33,6 +34,7 @@ class ActionLogger:
         self.steps: list[VerifiedActionStep] = []
         self.assertions: list[AssertionRecord] = []
         self.token_telemetry = TokenTelemetry()
+        self.model_transitions: list[ModelTransitionRecord] = []
 
     def set_start_url(self, start_url: str) -> None:
         self.start_url = self.redactor.redact(start_url)
@@ -51,6 +53,7 @@ class ActionLogger:
         error_reason: str | None = None,
         value_ref: str | None = None,
         value: str | None = None,
+        reconciliation_outcome: str | None = None,
     ) -> VerifiedActionStep:
         step = VerifiedActionStep(
             step_id=step_id,
@@ -66,6 +69,7 @@ class ActionLogger:
             error_reason=self.redactor.redact(error_reason) if error_reason else None,
             value_ref=value_ref,
             value=self.redactor.redact(value) if value is not None else None,
+            reconciliation_outcome=reconciliation_outcome,
         )
         self.steps.append(step)
         return step
@@ -94,6 +98,29 @@ class ActionLogger:
     def update_telemetry(self, telemetry: TokenTelemetry) -> None:
         self.token_telemetry = telemetry
 
+    def record_model_transition(
+        self,
+        *,
+        turn: int,
+        from_model: str,
+        to_model: str,
+        reason: str,
+        http_status: int | None = None,
+        retry_count: int = 0,
+        timestamp: datetime | None = None,
+    ) -> ModelTransitionRecord:
+        record = ModelTransitionRecord(
+            turn=max(1, turn),
+            from_model=str(self.redactor.redact(from_model)),
+            to_model=str(self.redactor.redact(to_model)),
+            reason=str(self.redactor.redact(reason))[:500] or "fallback",
+            http_status=http_status,
+            retry_count=max(0, int(retry_count)),
+            timestamp=timestamp or datetime.now(timezone.utc),
+        )
+        self.model_transitions.append(record)
+        return record
+
     def build_log(
         self,
         status: str = "RUNNING",
@@ -106,6 +133,7 @@ class ActionLogger:
             steps=self.steps,
             assertions=self.assertions,
             token_telemetry=self.token_telemetry,
+            model_transitions=self.model_transitions,
             workflow_id=self.workflow_id,
         )
 

@@ -497,7 +497,7 @@ def test_payload_prioritizes_navigation_links_over_footer_tag_cloud_at_row_limit
         if line.partition("|")[0].isdigit() and "|" in line
     ]
 
-    assert len(rows) == 120
+    assert len(rows) == 90
     assert "125|a|Books [nav]" in rows
     assert manager.get_element_metadata(snapshot_id, 125)["match_count"] == 1
 
@@ -556,11 +556,11 @@ def test_search_goals_retain_relevant_form_controls_at_row_limit(goal):
         if line.partition("|")[0].isdigit() and "|" in line
     ]
 
-    assert len(rows) == 120
+    assert len(rows) == 90
     assert "140|input|Search store [header]" in rows
     assert "141|button|Search [header]" in rows
-    assert rows.index("140|input|Search store [header]") < 120
-    assert rows.index("141|button|Search [header]") < 120
+    assert rows.index("140|input|Search store [header]") < 90
+    assert rows.index("141|button|Search [header]") < 90
 
 
 def test_text_input_static_value_is_valid_semantic_name(locator_engine):
@@ -656,6 +656,10 @@ def test_dom_distiller_file_exists_and_is_readable():
     assert "function installNavigationProtection" in content
     assert "event.stopImmediatePropagation()" in content
     assert "href: element.tagName.toLowerCase() === \"a\"" in content
+    assert "function isVisibleModalContainer" in content
+    assert "aria-hidden" in content
+    assert "parseFloat(style.opacity || \"1\") === 0" in content
+    assert "function getStateFlags" in content
 
 
 def test_dom_distiller_javascript_syntax():
@@ -668,3 +672,94 @@ def test_dom_distiller_javascript_syntax():
     )
 
     assert result.returncode == 0, result.stderr
+
+
+def test_snapshot_emits_non_default_state_flags_only():
+    manager = SnapshotManager()
+    snapshot_id = manager.create_snapshot([
+        element(
+            "//*[@id='agree']",
+            tag="input",
+            role="checkbox",
+            accessible_name="Agree",
+            visible_label="Agree",
+            checked=True,
+            required=True,
+        ),
+        element(
+            "//*[@id='plain']",
+            tag="button",
+            role="button",
+            accessible_name="Plain",
+            visible_label="Plain",
+        ),
+    ])
+
+    payload = manager.format_llm_payload(
+        snapshot_id,
+        goal="Complete form",
+        current_url="https://staging.example.com/form",
+    )
+
+    assert "0|input|Agree|[checked,required]" in payload
+    assert "1|button|Plain\n" in payload or payload.splitlines()[-2] == "1|button|Plain"
+
+
+def test_snapshot_scopes_to_visible_modal_and_falls_back_to_full_page_on_retry():
+    manager = SnapshotManager()
+    elements = [
+        element(
+            f"//*[@id='bg-{idx}']",
+            tag="a",
+            role="link",
+            accessible_name=f"Background {idx}",
+            visible_label=f"Background {idx}",
+            landmark="nav" if idx % 2 == 0 else "footer",
+            in_modal=False,
+        )
+        for idx in range(105)
+    ]
+    elements.append(
+        element(
+            "//*[@id='confirm-modal']",
+            tag="button",
+            role="button",
+            accessible_name="Confirm",
+            visible_label="Confirm",
+            landmark="main",
+            in_modal=True,
+        )
+    )
+    snapshot_id = manager.create_snapshot(elements)
+
+    default_payload = manager.format_llm_payload(
+        snapshot_id,
+        goal="Confirm dialog",
+        current_url="https://staging.example.com/orders",
+        retry_turn=False,
+    )
+    assert "MODAL_SCOPE: active_dialog_only" in default_payload
+    assert "105|button|Confirm [main]|[in-modal]" in default_payload
+    assert "Background 0" not in default_payload
+    omitted_line = next(
+        line for line in default_payload.splitlines()
+        if line.startswith("ELEMENTS_OMITTED:")
+    )
+    assert "ELEMENTS_OMITTED: 105 (landmarks:" in omitted_line
+    assert "nav=" in omitted_line
+    assert "footer=" in omitted_line
+
+    retry_payload = manager.format_llm_payload(
+        snapshot_id,
+        goal="Confirm dialog",
+        current_url="https://staging.example.com/orders",
+        retry_turn=True,
+    )
+    retry_rows = [
+        line for line in retry_payload.splitlines()
+        if line.partition("|")[0].isdigit() and "|" in line
+    ]
+    assert "MODAL_SCOPE: active_dialog_only" not in retry_payload
+    assert "Background 0" in retry_payload
+    assert "105|button|Confirm [main]|[in-modal]" in retry_payload
+    assert len(retry_rows) == 106

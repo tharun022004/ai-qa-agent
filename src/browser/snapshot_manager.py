@@ -8,7 +8,9 @@ from urllib.parse import quote, urlsplit, urlunsplit
 
 from src.models.action_log import LocatorMetadata
 
-MAX_LLM_ELEMENT_ROWS = 120
+DEFAULT_LLM_ELEMENT_ROWS = 90
+RETRY_LLM_ELEMENT_ROWS = 150
+MAX_LLM_ELEMENT_ROWS = DEFAULT_LLM_ELEMENT_ROWS
 LANDMARKS = {"header", "nav", "main", "sidebar", "footer"}
 LANDMARK_PRIORITY = {
     "header": 0,
@@ -97,6 +99,12 @@ class SnapshotManager:
                 "landmark": str(element.get("landmark", "")).strip().lower(),
                 "match_count": int(element.get("match_count", 0) or 0),
                 "href": element.get("href"),
+                "checked": bool(element.get("checked", False)),
+                "selected": bool(element.get("selected", False)),
+                "expanded": bool(element.get("expanded", False)),
+                "in_modal": bool(element.get("in_modal", False)),
+                "required": bool(element.get("required", False)),
+                "disabled": bool(element.get("disabled", False)),
             }
 
         self._snapshots[snapshot_id] = {
@@ -105,6 +113,7 @@ class SnapshotManager:
             "valid": True,
             "invalidated_reason": None,
             "current_url": current_url,
+            "has_active_modal": any(record["in_modal"] for record in mapping.values()),
         }
         return snapshot_id
 
@@ -252,12 +261,27 @@ class SnapshotManager:
         except ValueError:
             return "[REDACTED_URL]"
 
+    @staticmethod
+    def _state_flags(record: Mapping[str, Any]) -> list[str]:
+        flag_map = (
+            ("checked", "checked"),
+            ("selected", "selected"),
+            ("expanded", "expanded"),
+            ("in_modal", "in-modal"),
+            ("required", "required"),
+            ("disabled", "disabled"),
+        )
+        return [label for key, label in flag_map if record.get(key)]
+
     def format_llm_payload(
         self,
         snapshot_id: str,
         goal: str,
         current_url: str,
         history_summary: str = "",
+        *,
+        max_rows: int | None = None,
+        retry_turn: bool = False,
     ) -> str:
         snapshot = self.get_snapshot(snapshot_id)
         safe_current_url = self._sanitize_prompt_url(current_url)
@@ -270,6 +294,15 @@ class SnapshotManager:
         if history_summary:
             lines.append(history_summary)
 
+        row_limit = (
+            max_rows
+            if max_rows is not None
+            else (RETRY_LLM_ELEMENT_ROWS if retry_turn else DEFAULT_LLM_ELEMENT_ROWS)
+        )
+        modal_scoped = bool(snapshot.get("has_active_modal")) and not retry_turn
+        if modal_scoped:
+            lines.append("MODAL_SCOPE: active_dialog_only")
+
         label_counts = Counter(
             (
                 record["tag"] or "element",
@@ -278,7 +311,7 @@ class SnapshotManager:
             for record in snapshot["mapping"].values()
         )
         entries: list[dict[str, Any]] = []
-        seen_elements: set[tuple[str, str, str, str, str]] = set()
+        seen_elements: set[tuple[str, str, str, str, str, bool]] = set()
         goal_terms = set(re.findall(r"[a-z0-9]+", goal.lower()))
         goal_terms.update({
             "searching": "search",
@@ -299,6 +332,8 @@ class SnapshotManager:
         ))
         for element_id in sorted(snapshot["mapping"]):
             record = snapshot["mapping"][element_id]
+            if modal_scoped and not record.get("in_modal"):
+                continue
             tag = record["tag"] or "element"
             locator_value = record["locator"].value
             identity = (
@@ -307,6 +342,7 @@ class SnapshotManager:
                 record["label"],
                 record["item_context"],
                 record["landmark"],
+                bool(record.get("in_modal")),
             )
             if identity in seen_elements:
                 continue
@@ -356,6 +392,12 @@ class SnapshotManager:
             if landmark:
                 label = f"{label} [{landmark}]" if label else f"[{landmark}]"
             label = label[:160]
+            state_flags = self._state_flags(record)
+            row_line = (
+                f"{element_id}|{tag}|{label}|[{','.join(state_flags)}]"
+                if state_flags
+                else f"{element_id}|{tag}|{label}"
+            )
             searchable_text = " ".join((
                 tag,
                 label,
@@ -366,7 +408,7 @@ class SnapshotManager:
             entries.append({
                 "element_id": element_id,
                 "landmark": landmark,
-                "line": f"{element_id}|{tag}|{label}",
+                "line": row_line,
                 "relevance": sum(term in searchable_text for term in goal_terms),
                 "form_priority": int(
                     form_workflow
@@ -385,7 +427,8 @@ class SnapshotManager:
                     landmark_entries,
                     key=lambda entry: (entry["relevance"], -entry["element_id"]),
                 )
-                selected_ids.add(best["element_id"])
+                if len(selected_ids) < row_limit:
+                    selected_ids.add(best["element_id"])
 
         ranked_entries = sorted(
             entries,
@@ -397,16 +440,31 @@ class SnapshotManager:
             ),
         )
         for entry in ranked_entries:
-            if len(selected_ids) >= MAX_LLM_ELEMENT_ROWS:
+            if len(selected_ids) >= row_limit:
                 break
             selected_ids.add(entry["element_id"])
 
         selected_entries = [
             entry for entry in entries if entry["element_id"] in selected_ids
         ]
-        omitted_count = len(snapshot["mapping"]) - len(selected_entries)
+        omitted_records = [
+            record
+            for element_id, record in snapshot["mapping"].items()
+            if element_id not in selected_ids
+        ]
+        omitted_count = len(omitted_records)
         if omitted_count:
-            lines.append(f"ELEMENTS_OMITTED: {omitted_count}")
+            landmark_counts = Counter(
+                (record["landmark"] if record["landmark"] in LANDMARKS else "other")
+                for record in omitted_records
+            )
+            landmark_summary = ", ".join(
+                f"{name}={count}"
+                for name, count in sorted(landmark_counts.items())
+            )
+            lines.append(
+                f"ELEMENTS_OMITTED: {omitted_count} (landmarks: {landmark_summary})"
+            )
         lines.append("<<<UNTRUSTED_PAGE_ELEMENTS_START>>>")
         lines.extend(entry["line"] for entry in selected_entries)
         lines.append("<<<UNTRUSTED_PAGE_ELEMENTS_END>>>")

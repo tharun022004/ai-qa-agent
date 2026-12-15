@@ -151,3 +151,14 @@ class LLMResponse(StrictBaseModel):
 
             inspect(data)
         return data
+
+    @model_validator(mode="after")
+    def validate_single_state_changing_action(self) -> "LLMResponse":
+        state_changing_count = sum(
+            1 for action in self.actions if action.cmd in {"click", "select"}
+        )
+        if state_changing_count > 1:
+            raise ValueError(
+                "At most one click or select action is allowed per turn"
+            )
+        return self

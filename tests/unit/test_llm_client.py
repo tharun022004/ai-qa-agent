@@ -300,3 +300,92 @@ def test_fallback_models_parse_comma_separated_cli_value():
         "openai/model-b",
     ]
     assert _parse_fallback_models(" , ") is None
+
+
+@pytest.mark.asyncio
+async def test_session_pins_to_fallback_after_controlled_mid_run_transition(monkeypatch):
+    models_called = []
+
+    def fake_urlopen(request, timeout):
+        model = json.loads(request.data.decode("utf-8"))["model"]
+        models_called.append(model)
+        if model == "primary":
+            raise http_error(429, {"Retry-After": "120"}, "quota exhausted")
+        return success_response()
+
+    monkeypatch.setattr("src.orchestration.llm_client.urlopen", fake_urlopen)
+    client = OpenAICompatibleLLMClient(
+        model="primary",
+        fallback_models=["backup-a", "backup-b"],
+    )
+
+    first = await client.propose("Turn 1 prompt")
+    second = await client.propose("Turn 2 prompt")
+
+    assert first.model == "backup-a"
+    assert second.model == "backup-a"
+    assert models_called == ["primary", "backup-a", "backup-a"]
+    assert len(first.transitions) == 1
+    assert first.transitions[0]["from_model"] == "primary"
+    assert first.transitions[0]["to_model"] == "backup-a"
+    assert first.transitions[0]["http_status"] == 429
+    assert second.transitions == ()
+    assert len(client.model_transitions) == 1
+
+
+@pytest.mark.asyncio
+async def test_retry_after_wait_cap_prevents_excessive_sleep_and_triggers_fallback(monkeypatch):
+    delays = []
+    models_called = []
+
+    def fake_urlopen(request, timeout):
+        model = json.loads(request.data.decode("utf-8"))["model"]
+        models_called.append(model)
+        if model == "primary":
+            raise http_error(429, {"Retry-After": "10"}, "burst limit")
+        return success_response()
+
+    async def fake_sleep(seconds):
+        delays.append(seconds)
+
+    monkeypatch.setattr("src.orchestration.llm_client.urlopen", fake_urlopen)
+    client = OpenAICompatibleLLMClient(
+        model="primary",
+        fallback_models=["backup"],
+        max_retry_after_seconds=5.0,
+    )
+    monkeypatch.setattr(client, "_sleep", fake_sleep)
+
+    result = await client.propose("Inspect page")
+
+    assert result.model == "backup"
+    assert models_called == ["primary", "backup"]
+    assert delays == []
+
+
+@pytest.mark.asyncio
+async def test_retry_after_sleep_is_capped_at_max_retry_after_seconds(monkeypatch):
+    delays = []
+    calls = 0
+
+    def fake_urlopen(request, timeout):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise http_error(429, {"Retry-After": "5"}, "short burst")
+        return success_response()
+
+    async def fake_sleep(seconds):
+        delays.append(seconds)
+
+    monkeypatch.setattr("src.orchestration.llm_client.urlopen", fake_urlopen)
+    client = OpenAICompatibleLLMClient(
+        model="primary",
+        max_retry_after_seconds=5.0,
+    )
+    monkeypatch.setattr(client, "_sleep", fake_sleep)
+
+    result = await client.propose("Inspect page")
+
+    assert result.model == "primary"
+    assert delays == [5.0]

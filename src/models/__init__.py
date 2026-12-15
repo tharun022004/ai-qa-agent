@@ -1,6 +1,7 @@
 from .action_log import (
     AssertionRecord,
     LocatorMetadata,
+    ModelTransitionRecord,
     TokenTelemetry,
     VerifiedActionStep,
     WorkflowExecutionLog,
@@ -16,6 +17,7 @@ from .workflow import WorkflowInput
 __all__ = [
     "AssertionRecord",
     "LocatorMetadata",
+    "ModelTransitionRecord",
     "TokenTelemetry",
     "VerifiedActionStep",
     "WorkflowExecutionLog",
