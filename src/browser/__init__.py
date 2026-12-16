@@ -1,3 +1,8 @@
+from .capability_matrix import (
+    BrowserCapabilityMatrix,
+    CapabilityEntry,
+    CapabilityStatus,
+)
 from .locator_engine import (
     DuplicateLocatorError,
     DynamicIdRejectedError,
@@ -6,6 +11,11 @@ from .locator_engine import (
     LocatorValidationError,
     ObstructedElementError,
     StaleElementError,
+)
+from .pii_redactor import (
+    PIIRedactionBlockedError,
+    PIIRedactionResult,
+    PIIScreenshotRedactor,
 )
 from .snapshot_manager import (
     InvalidSnapshotIdError,
@@ -27,6 +37,9 @@ from .mcp_client import (
 )
 
 __all__ = [
+    "BrowserCapabilityMatrix",
+    "CapabilityEntry",
+    "CapabilityStatus",
     "DuplicateLocatorError",
     "DynamicIdRejectedError",
     "LocatorEngine",
@@ -44,6 +57,9 @@ __all__ = [
     "ElementClickInterceptedAdapterError",
     "MCPDisconnectedError",
     "NoSuchElementAdapterError",
+    "PIIRedactionBlockedError",
+    "PIIRedactionResult",
+    "PIIScreenshotRedactor",
     "SchemaValidationAdapterError",
     "SeleniumMCPClient",
     "StaleElementAdapterError",

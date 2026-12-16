@@ -4,6 +4,7 @@ from pathlib import Path
 from typing import Callable, Iterable, Mapping, Any
 
 from src.models.action_log import LocatorMetadata
+from src.models.ir import ContextHop, validate_context_chain_locators
 
 
 class LocatorValidationError(ValueError):
@@ -205,6 +206,106 @@ class LocatorEngine:
             rule_tier=8,
         ), 8
 
+    @staticmethod
+    def _css_attr_literal(value: str) -> str:
+        escaped = str(value).replace("\\", "\\\\").replace('"', '\\"')
+        return f'"{escaped}"'
+
+    @staticmethod
+    def _css_id_selector(element_id: str) -> str:
+        escaped = re.sub(r"([^A-Za-z0-9_-])", r"\\\1", str(element_id))
+        return f"#{escaped}"
+
+    def build_css_locator(self, element: Mapping[str, Any]) -> tuple[LocatorMetadata, int]:
+        """Build a CSS-only locator (required for Shadow DOM targets)."""
+        tag = str(element.get("tag", "")).lower() or "*"
+        role = str(element.get("role", "")).lower()
+        accessible_name = str(element.get("accessible_name") or element.get("label") or "")
+
+        data_testid = element.get("data-testid")
+        if data_testid:
+            return LocatorMetadata(
+                type="css",
+                value=f"[data-testid={self._css_attr_literal(str(data_testid))}]",
+                stability_score="HIGH",
+                rule_tier=1,
+            ), 1
+
+        data_cy = element.get("data-cy")
+        if data_cy:
+            return LocatorMetadata(
+                type="css",
+                value=f"[data-cy={self._css_attr_literal(str(data_cy))}]",
+                stability_score="HIGH",
+                rule_tier=2,
+            ), 2
+
+        element_id = element.get("id")
+        if element_id:
+            self.reject_dynamic_id(str(element_id))
+            return LocatorMetadata(
+                type="css",
+                value=self._css_id_selector(str(element_id)),
+                stability_score="HIGH",
+                rule_tier=3,
+            ), 3
+
+        if role and accessible_name:
+            return LocatorMetadata(
+                type="css",
+                value=(
+                    f"{tag}[role={self._css_attr_literal(role)}]"
+                    f"[aria-label={self._css_attr_literal(accessible_name)}]"
+                ),
+                stability_score="MEDIUM",
+                rule_tier=4,
+            ), 4
+
+        name = element.get("name")
+        if name:
+            return LocatorMetadata(
+                type="css",
+                value=f"{tag}[name={self._css_attr_literal(str(name))}]",
+                stability_score="MEDIUM",
+                rule_tier=5,
+            ), 5
+
+        if accessible_name:
+            return LocatorMetadata(
+                type="css",
+                value=f"{tag}[aria-label={self._css_attr_literal(accessible_name)}]",
+                stability_score="MEDIUM",
+                rule_tier=6,
+            ), 6
+
+        placeholder = element.get("placeholder")
+        if placeholder:
+            return LocatorMetadata(
+                type="css",
+                value=f"{tag}[placeholder={self._css_attr_literal(str(placeholder))}]",
+                stability_score="LOW",
+                rule_tier=7,
+            ), 7
+
+        raise LocatorValidationError(
+            "Cannot produce a CSS-only shadow locator without a stable attribute or accessible name"
+        )
+
+    @staticmethod
+    def validate_context_chain(
+        context_chain: Iterable[ContextHop | Mapping[str, Any]],
+        target_locator: LocatorMetadata,
+    ) -> list[ContextHop]:
+        hops = [
+            hop if isinstance(hop, ContextHop) else ContextHop.model_validate(hop)
+            for hop in context_chain
+        ]
+        try:
+            validate_context_chain_locators(hops, target_locator.type)
+        except ValueError as exc:
+            raise LocatorValidationError(str(exc)) from exc
+        return hops
+
     def validate_unique(
         self,
         locator: LocatorMetadata,
@@ -270,9 +371,16 @@ class LocatorEngine:
         locator: LocatorMetadata,
         live_state: Mapping[str, Any],
         expected_semantics: Mapping[str, Any] | None = None,
+        context_chain: Iterable[ContextHop | Mapping[str, Any]] | None = None,
     ) -> bool:
+        if context_chain:
+            self.validate_context_chain(context_chain, locator)
         if not live_state:
             raise StaleElementError("Element is no longer present")
+        if live_state.get("context_valid") is False:
+            raise StaleElementError(
+                str(live_state.get("context_error") or "Nested context hop is unavailable")
+            )
 
         count = live_state.get("count")
         if count is None:

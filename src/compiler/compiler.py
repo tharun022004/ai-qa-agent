@@ -161,11 +161,19 @@ class Compiler:
         return written
 
     @staticmethod
-    def _locator_view(locator: IRLocator) -> dict[str, str]:
+    def _locator_view(locator: IRLocator) -> dict[str, Any]:
         return {
             "locator_ref": locator.locator_ref,
             "by_constant": _by_constant(locator.type),
             "value": locator.value,
+            "context_chain": [
+                {
+                    "type": hop.type,
+                    "by_constant": _by_constant(hop.strategy),
+                    "value": hop.locator,
+                }
+                for hop in locator.context_chain
+            ],
         }
 
 

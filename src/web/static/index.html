@@ -108,6 +108,18 @@
             <div><p class="eyebrow">EXECUTION TRACE</p><h2>Live progress</h2></div>
             <span id="connection-state" class="connection-state">Waiting for a run</span>
           </div>
+          <div id="approval-panel" class="demo-banner" hidden>
+            <div>
+              <strong>Human Approval Required</strong>
+              <p id="approval-summary"></p>
+              <label class="field-label" for="approver-id">Approver ID</label>
+              <input id="approver-id" type="text" placeholder="qa-engineer@example.com">
+              <div class="field-grid">
+                <button id="approve-action" class="button button-primary" type="button">Approve Action</button>
+                <button id="reject-action" class="button button-secondary" type="button">Reject Action</button>
+              </div>
+            </div>
+          </div>
           <div id="timeline" class="timeline"><div class="empty-state"><span class="empty-icon">◷</span><h3>Progress appears here</h3><p>Start a discovery run to see browser and assertion events in real time.</p></div></div>
         </section>
 
@@ -143,6 +155,7 @@
             <div class="demo-icon">▶</div><div><strong>Replay the compiled test suite</strong><p>Runs generated pytest tests with no model request. A visible browser uses the same desktop viewport as discovery.</p></div>
           </div>
           <label class="check-row demo-check"><input id="visible-browser" type="checkbox" checked><span><strong>Visible Browser (1440 × 900)</strong><small>Uncheck to replay headlessly</small></span></label>
+          <label class="check-row demo-check"><input id="confirm-headed-replay" type="checkbox"><span><strong>Confirm local headed host Chrome execution</strong><small>Required for headed mode; restricts browser egress to workflow allowlisted domains</small></span></label>
           <div id="replay-secret-prompt" class="replay-secret-prompt"></div>
           <button id="start-replay" class="button button-primary" disabled>Run Live Demo (0 Tokens) <span>→</span></button>
           <div class="terminal-heading"><span>PYTEST OUTPUT</span><span id="replay-duration"></span></div>

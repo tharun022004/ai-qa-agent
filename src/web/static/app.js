@@ -8,6 +8,7 @@ const state = {
   selectedFile: null,
   availableSecretKeys: [],
   requiredSecretKeys: [],
+  pendingApproval: null,
 };
 
 const $ = (selector) => document.querySelector(selector);
@@ -142,7 +143,45 @@ function eventMessage(eventName, data) {
   if (eventName === "step") return `${data.action || "action"} · ${data.status || ""}`;
   if (eventName === "assertion") return `${data.command || "assertion"} · ${data.passed ? "passed" : "failed"}`;
   if (eventName === "proposal") return `LLM proposed ${data.proposed_status || "next action"}`;
+  if (eventName === "approval_required") return `Approval required for ${data.operation || data.command}: ${data.expected_impact || ""}`;
+  if (eventName === "approval_resolved") return `Approval ${data.decision || "resolved"}${data.approver_id ? ` by ${data.approver_id}` : ""}`;
   return JSON.stringify(data);
+}
+
+function renderApprovalPanel(pending) {
+  state.pendingApproval = pending || null;
+  const panel = $("#approval-panel");
+  if (!panel) return;
+  if (!pending) {
+    panel.hidden = true;
+    return;
+  }
+  panel.hidden = false;
+  $("#approval-summary").textContent =
+    `[${pending.risk_tier}] ${pending.command} (${pending.operation}) on "${pending.target_label || "target"}" ` +
+    `at ${pending.page_url || "page"} — Impact: ${pending.expected_impact || ""} (hash: ${String(pending.action_hash || "").slice(0, 12)}…)`;
+}
+
+async function submitApprovalDecision(decision) {
+  if (!state.currentRunId || !state.pendingApproval) return;
+  const approverId = ($("#approver-id")?.value || "").trim();
+  if (!approverId) {
+    addTimelineEvent("error", { message: "Enter your Approver ID before submitting a decision." });
+    return;
+  }
+  try {
+    await api(`/api/runs/${state.currentRunId}/approval`, {
+      method: "POST",
+      body: JSON.stringify({
+        action_hash: state.pendingApproval.action_hash,
+        decision,
+        approver_id: approverId,
+      }),
+    });
+    renderApprovalPanel(null);
+  } catch (error) {
+    addTimelineEvent("error", { message: error.message });
+  }
 }
 
 function addTimelineEvent(eventName, data) {
@@ -166,13 +205,18 @@ function connectRunEvents(runId) {
   const events = new EventSource(`/api/runs/${runId}/events`);
   state.runEvents = events;
   $("#connection-state").textContent = "Streaming run events";
-  for (const name of ["status", "turn", "proposal", "step", "assertion", "error", "complete"]) {
+  for (const name of ["status", "turn", "proposal", "step", "assertion", "approval_required", "approval_resolved", "error", "complete"]) {
     events.addEventListener(name, async (event) => {
       const data = JSON.parse(event.data);
       addTimelineEvent(name, data);
+      if (name === "approval_required") {
+        renderApprovalPanel(data);
+      } else if (name === "approval_resolved") {
+        renderApprovalPanel(null);
+      }
       if (data.status) $("#metric-status").textContent = data.status;
       const terminalStatus = data.status && ![
-        "QUEUED", "RUNNING", "STARTING", "DISCOVERING", "PLANNING", "COMPILING",
+        "QUEUED", "RUNNING", "STARTING", "DISCOVERING", "PLANNING", "COMPILING", "WAITING_APPROVAL",
       ].includes(data.status);
       if (["complete", "error"].includes(name) || terminalStatus) {
         events.close();
@@ -196,6 +240,7 @@ async function selectRun(runId, reconnect = true) {
     state.availableSecretKeys = run.available_secret_keys || [];
     state.requiredSecretKeys = run.required_secret_keys || [];
     setMetrics(run);
+    renderApprovalPanel(run.pending_approval);
     if (reconnect) {
       $("#timeline").replaceChildren();
       connectRunEvents(runId);
@@ -404,12 +449,22 @@ function connectReplayEvents(runId) {
 async function startReplay() {
   if (!state.currentRunId) return;
   try {
+    const visibleBrowser = $("#visible-browser").checked;
+    const developerConfirmed = Boolean($("#confirm-headed-replay")?.checked);
+    if (visibleBrowser && !developerConfirmed) {
+      addTimelineEvent("error", {
+        message: "Check the developer confirmation box before launching headed host Chrome replay.",
+      });
+      return;
+    }
     $("#start-replay").disabled = true;
     const secrets = replaySecretOverrides();
     const response = await api(`/api/runs/${state.currentRunId}/replay`, {
       method: "POST",
       body: JSON.stringify({
-        visible_browser: $("#visible-browser").checked,
+        visible_browser: visibleBrowser,
+        execution_mode: "local",
+        developer_confirmed: developerConfirmed,
         secrets,
       }),
     });
@@ -479,6 +534,8 @@ async function init() {
   $("#xpath-search").addEventListener("input", filterXpaths);
   $("#copy-file").addEventListener("click", () => navigator.clipboard.writeText($("#code-view code").textContent));
   $("#start-replay").addEventListener("click", startReplay);
+  $("#approve-action")?.addEventListener("click", () => submitApprovalDecision("approved"));
+  $("#reject-action")?.addEventListener("click", () => submitApprovalDecision("rejected"));
   try {
     await Promise.all([loadPresets(), refreshRuns()]);
   } catch (error) {

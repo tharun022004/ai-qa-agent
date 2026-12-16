@@ -24,19 +24,224 @@
     }).join(", \"'\", ") + ")";
   }
 
+  function escapeCssAttr(value) {
+    return String(value).replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+  }
+
+  function escapeCssIdent(value) {
+    if (window.CSS && typeof window.CSS.escape === "function") {
+      return window.CSS.escape(String(value));
+    }
+    return String(value).replace(/([^A-Za-z0-9_-])/g, "\\$1");
+  }
+
+  function cssMatchCount(rootNode, selector) {
+    try {
+      return rootNode.querySelectorAll(selector).length;
+    } catch (error) {
+      return 0;
+    }
+  }
+
+  function buildCssLocator(element, rootNode) {
+    var scope = rootNode || document;
+    var tag = element.tagName.toLowerCase();
+    var role = getRole(element);
+    var accessibleName = getLabel(element);
+    var testId = element.getAttribute("data-testid");
+    var cyId = element.getAttribute("data-cy");
+    var id = element.id;
+    var name = element.getAttribute("name");
+    var placeholder = element.getAttribute("placeholder");
+    var candidates = [];
+
+    if (testId) {
+      candidates.push({
+        type: "data-testid",
+        rule_tier: 1,
+        stability_score: "HIGH",
+        value: '[data-testid="' + escapeCssAttr(testId) + '"]'
+      });
+    }
+    if (cyId) {
+      candidates.push({
+        type: "data-cy",
+        rule_tier: 2,
+        stability_score: "HIGH",
+        value: '[data-cy="' + escapeCssAttr(cyId) + '"]'
+      });
+    }
+    if (id && !isDynamicId(id)) {
+      candidates.push({
+        type: "stable_id",
+        rule_tier: 3,
+        stability_score: "HIGH",
+        value: "#" + escapeCssIdent(id)
+      });
+    }
+    if (role && element.getAttribute("aria-label")) {
+      candidates.push({
+        type: "role_accessible_name",
+        rule_tier: 4,
+        stability_score: "MEDIUM",
+        value: tag + '[role="' + escapeCssAttr(role) + '"][aria-label="' +
+          escapeCssAttr(element.getAttribute("aria-label")) + '"]'
+      });
+    }
+    if (name) {
+      candidates.push({
+        type: "name",
+        rule_tier: 5,
+        stability_score: "MEDIUM",
+        value: tag + '[name="' + escapeCssAttr(name) + '"]'
+      });
+    }
+    if (element.getAttribute("aria-label")) {
+      candidates.push({
+        type: "label",
+        rule_tier: 6,
+        stability_score: "MEDIUM",
+        value: tag + '[aria-label="' + escapeCssAttr(element.getAttribute("aria-label")) + '"]'
+      });
+    }
+    if (placeholder) {
+      candidates.push({
+        type: "placeholder",
+        rule_tier: 7,
+        stability_score: "LOW",
+        value: tag + '[placeholder="' + escapeCssAttr(placeholder) + '"]'
+      });
+    }
+    if (tag === "input" && element.getAttribute("value")) {
+      candidates.push({
+        type: "label",
+        rule_tier: 6,
+        stability_score: "MEDIUM",
+        value: 'input[value="' + escapeCssAttr(element.getAttribute("value")) + '"]'
+      });
+    }
+
+    for (var i = 0; i < candidates.length; i += 1) {
+      var candidate = candidates[i];
+      if (cssMatchCount(scope, candidate.value) === 1) {
+        candidate.match_count = 1;
+        return candidate;
+      }
+    }
+
+    // Structural CSS path inside rootNode (never XPath) as bounded last resort for shadow/iframe hosts
+    var parts = [];
+    var current = element;
+    while (current && current.nodeType === 1 && current !== scope && parts.length < 8) {
+      var curTag = current.tagName.toLowerCase();
+      if (current.id && !isDynamicId(current.id)) {
+        parts.unshift("#" + escapeCssIdent(current.id));
+        break;
+      }
+      var parent = current.parentElement;
+      if (!parent) {
+        parts.unshift(curTag);
+        break;
+      }
+      var sameTagSiblings = Array.prototype.filter.call(parent.children, function (sib) {
+        return sib.tagName === current.tagName;
+      });
+      if (sameTagSiblings.length > 1) {
+        var idx = sameTagSiblings.indexOf(current) + 1;
+        parts.unshift(curTag + ":nth-of-type(" + idx + ")");
+      } else {
+        parts.unshift(curTag);
+      }
+      current = parent;
+    }
+    var structural = parts.join(" > ");
+    if (structural && cssMatchCount(scope, structural) === 1) {
+      return {
+        type: "css_structural",
+        rule_tier: 8,
+        stability_score: "LOW",
+        value: structural,
+        match_count: 1
+      };
+    }
+    return null;
+  }
+
   function hasHiddenOrInertAncestor(element) {
     var node = element;
     while (node && node !== document.documentElement) {
-      if (node.hidden || node.inert) {
+      if (node.hidden || node.inert || node.getAttribute("aria-hidden") === "true") {
         return true;
       }
       var nodeStyle = window.getComputedStyle(node);
-      if (nodeStyle.display === "none" || nodeStyle.visibility === "hidden" || nodeStyle.visibility === "collapse") {
+      if (
+        nodeStyle.display === "none" ||
+        nodeStyle.visibility === "hidden" ||
+        nodeStyle.visibility === "collapse" ||
+        parseFloat(nodeStyle.opacity || "1") === 0
+      ) {
         return true;
       }
       node = node.parentElement;
     }
     return false;
+  }
+
+  function isVisibleModalContainer(modal) {
+    if (!modal || modal.nodeType !== 1) {
+      return false;
+    }
+    if (hasHiddenOrInertAncestor(modal)) {
+      return false;
+    }
+    var style = window.getComputedStyle(modal);
+    if (
+      style.display === "none" ||
+      style.visibility === "hidden" ||
+      style.visibility === "collapse" ||
+      parseFloat(style.opacity || "1") === 0
+    ) {
+      return false;
+    }
+    var rect = modal.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) {
+      return false;
+    }
+    var overlapsViewport = (
+      rect.right > 0 &&
+      rect.bottom > 0 &&
+      rect.left < window.innerWidth &&
+      rect.top < window.innerHeight
+    );
+    return overlapsViewport;
+  }
+
+  function getActiveModalRoots(interactableElements) {
+    var modalNodes = Array.prototype.slice.call(
+      document.querySelectorAll("[role='dialog'],[aria-modal='true'],dialog[open]")
+    );
+    return modalNodes.filter(function (modal) {
+      if (!isVisibleModalContainer(modal)) {
+        return false;
+      }
+      return interactableElements.some(function (element) {
+        return modal.contains(element);
+      });
+    });
+  }
+
+  function getStateFlags(element, activeModalRoots) {
+    var inModal = activeModalRoots.some(function (modal) {
+      return modal.contains(element);
+    });
+    return {
+      checked: Boolean(element.checked) || element.getAttribute("aria-checked") === "true",
+      selected: Boolean(element.selected) || element.getAttribute("aria-selected") === "true",
+      expanded: element.getAttribute("aria-expanded") === "true",
+      in_modal: inModal,
+      required: Boolean(element.required) || element.getAttribute("aria-required") === "true",
+      disabled: Boolean(element.disabled) || element.getAttribute("aria-disabled") === "true"
+    };
   }
 
   function getRole(element) {
@@ -679,7 +884,10 @@
       return false;
     }
     var tag = element.tagName.toLowerCase();
-    var semanticRoles = ["button", "link", "tab", "checkbox", "option", "combobox"];
+    var semanticRoles = [
+      "button", "link", "tab", "checkbox", "option", "combobox",
+      "listbox", "menuitem", "treeitem", "radio", "switch"
+    ];
     var role = getRole(element);
     var qualifies = (
       ["a", "button", "input", "select", "textarea"].indexOf(tag) !== -1 ||
@@ -713,68 +921,684 @@
     return true;
   }
 
-  function distill() {
-    var candidates = Array.prototype.slice.call(
-      document.querySelectorAll(
-        "a,button,input,select,textarea,[role='button'],[role='link'],[role='tab']," +
-        "[role='checkbox'],[role='option'],[role='combobox'],[contenteditable='true']"
-      )
-    );
-    var elements = [];
-    var seenLocators = {};
+  function getAccessibilityDetails(element, rootNode) {
+    var scope = rootNode || element.ownerDocument || document;
+    var controlsId = normalizedText(element.getAttribute("aria-controls"));
+    var activeId = normalizedText(element.getAttribute("aria-activedescendant"));
+    var controlsNode = controlsId && typeof scope.getElementById === "function"
+      ? scope.getElementById(controlsId)
+      : (controlsId ? scope.querySelector("#" + escapeCssIdent(controlsId)) : null);
+    var activeNode = activeId && typeof scope.getElementById === "function"
+      ? scope.getElementById(activeId)
+      : (activeId ? scope.querySelector("#" + escapeCssIdent(activeId)) : null);
+    return {
+      aria_expanded: element.getAttribute("aria-expanded"),
+      aria_controls: controlsId || null,
+      aria_controls_role: controlsNode ? getRole(controlsNode) : null,
+      aria_activedescendant: activeId || null,
+      aria_activedescendant_label: activeNode ? normalizedText(activeNode.textContent).slice(0, 120) : null,
+      aria_haspopup: element.getAttribute("aria-haspopup")
+    };
+  }
 
-    candidates.forEach(function (element) {
-      if (!isInteractable(element)) {
+  function detectVirtualizedContainers(rootNode) {
+    var scope = rootNode || document;
+    var containers = [];
+    var seen = [];
+    var candidates = Array.prototype.slice.call(
+      scope.querySelectorAll("[role='grid'],[role='table'],[data-virtualized],.virtual-scroll")
+    );
+    candidates.forEach(function (container) {
+      if (seen.indexOf(container) !== -1) {
         return;
       }
-      var rect = element.getBoundingClientRect();
-      var obstruction = getObstruction(element, rect);
-      var locator = buildLocator(element);
-      if (!locator) {
+      seen.push(container);
+      var rows = container.querySelectorAll("[role='row'],tr,[data-row-index]");
+      var css = buildCssLocator(container, scope);
+      var ariaRowCount = parseInt(container.getAttribute("aria-rowcount") || "0", 10) || 0;
+      if (
+        container.scrollHeight > container.clientHeight ||
+        ariaRowCount > rows.length ||
+        container.hasAttribute("data-virtualized")
+      ) {
+        containers.push({
+          locator: css ? css.value : "",
+          strategy: "css",
+          rendered_row_count: rows.length,
+          aria_rowcount: ariaRowCount,
+          scrollable: container.scrollHeight > container.clientHeight
+        });
+      }
+    });
+    return containers;
+  }
+
+  function readVirtualizedRows(containerSelector, maxRows) {
+    var limit = Math.max(1, Math.min(Number(maxRows) || 50, 200));
+    var container = document.querySelector(containerSelector);
+    var scopeLimitation =
+      "Top-level document only; identical rows under DOM recycling and nested/in-frame/in-shadow scroll containers are unsupported or unreliable";
+    if (!container) {
+      return {
+        found: false,
+        rows: [],
+        scroll_top: 0,
+        scroll_height: 0,
+        client_height: 0,
+        identity_mode: "heuristic_text",
+        identity_reliable: false,
+        scope_limitation: scopeLimitation
+      };
+    }
+    var rowNodes = Array.prototype.slice.call(
+      container.querySelectorAll("[role='row'],tr,[data-row-index]")
+    );
+    var rows = [];
+    var allStable = true;
+    for (var i = 0; i < rowNodes.length && rows.length < limit; i += 1) {
+      var row = rowNodes[i];
+      var text = normalizedText(row.textContent).slice(0, 200);
+      if (!text) {
+        continue;
+      }
+      var stableId =
+        row.getAttribute("aria-rowindex") ||
+        row.getAttribute("data-row-index") ||
+        row.getAttribute("data-row-id") ||
+        row.getAttribute("data-key") ||
+        null;
+      if (!stableId) {
+        allStable = false;
+      }
+      rows.push({
+        stable_id: stableId,
+        row_index: stableId,
+        viewport_slot: String(i),
+        text: text
+      });
+    }
+    var identityReliable = rows.length > 0 && allStable;
+    return {
+      found: true,
+      rows: rows,
+      scroll_top: container.scrollTop,
+      scroll_height: container.scrollHeight,
+      client_height: container.clientHeight,
+      identity_mode: identityReliable ? "stable_id" : "heuristic_text",
+      identity_reliable: identityReliable,
+      scope_limitation: scopeLimitation
+    };
+  }
+
+  function collectVisualControls(rootNode, contextChain, visualControls, seenVisual) {
+    if (!rootNode || typeof rootNode.querySelectorAll !== "function") {
+      return;
+    }
+    var candidates = Array.prototype.slice.call(
+      rootNode.querySelectorAll("canvas,input[type='image'],[role='img'][tabindex],img[onclick],svg[onclick]")
+    );
+    candidates.forEach(function (el) {
+      if (hasHiddenOrInertAncestor(el)) {
         return;
       }
-      if (seenLocators[locator.value]) {
+      var rect = el.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) {
         return;
       }
-      seenLocators[locator.value] = true;
-      var accessibleName = getLabel(element);
-      elements.push({
-        id: elements.length,
-        tag: element.tagName.toLowerCase(),
-        role: getRole(element),
-        accessible_name: accessibleName,
-        visible_label: getLabel(element),
-        item_context: getItemContext(element, accessibleName),
-        context_container: getContextContainer(element),
-        landmark: getLandmark(element),
-        href: element.tagName.toLowerCase() === "a"
-          ? element.getAttribute("href")
-          : null,
-        "data-testid": element.getAttribute("data-testid"),
-        "data-cy": element.getAttribute("data-cy"),
-        id_attribute: element.id || null,
-        name: element.getAttribute("name"),
-        type: element.getAttribute("type"),
-        placeholder: element.getAttribute("placeholder"),
-        normalized_text: normalizedText(element.textContent),
-        locator_type: "xpath",
-        locator: locator.value,
-        rule_tier: locator.rule_tier,
-        match_count: locator.match_count,
-        stability_score: locator.stability_score,
-        visible: true,
-        enabled: true,
-        unobstructed: !obstruction.obstructed,
-        obstruction_reason: obstruction.reason
+      var tag = el.tagName.toLowerCase();
+      var label = getLabel(el) || normalizedText(el.getAttribute("alt")) || normalizedText(el.getAttribute("title")) || "";
+      var key = JSON.stringify(contextChain) + "::" + tag + "::" + label + "::" + Math.round(rect.left) + ":" + Math.round(rect.top);
+      if (seenVisual[key]) {
+        return;
+      }
+      seenVisual[key] = true;
+      visualControls.push({
+        tag: tag,
+        role: getRole(el) || (tag === "canvas" ? "canvas" : "img"),
+        label: label.slice(0, 160),
+        rect: {
+          x: rect.left,
+          y: rect.top,
+          width: rect.width,
+          height: rect.height
+        },
+        context_chain: contextChain.slice()
       });
     });
+  }
+
+  function extractSensitiveRegions() {
+    var vw = Number(window.innerWidth || 0);
+    var vh = Number(window.innerHeight || 0);
+    var rawDpr = window.devicePixelRatio;
+    var dpr = typeof rawDpr === "number" && isFinite(rawDpr) && rawDpr > 0 ? rawDpr : 0;
+    var regions = [];
+    var sensitiveTargets = [];
+    var overlayCandidates = [];
+    var textCandidates = [];
+    var uninspectableRegions = [];
+
+    function clampViewportRect(rect) {
+      if (!rect || vw <= 0 || vh <= 0) {
+        return null;
+      }
+      var x1 = Math.max(0, Math.min(vw, Number(rect.left || 0)));
+      var y1 = Math.max(0, Math.min(vh, Number(rect.top || 0)));
+      var x2 = Math.max(0, Math.min(vw, Number(rect.right || 0)));
+      var y2 = Math.max(0, Math.min(vh, Number(rect.bottom || 0)));
+      var width = x2 - x1;
+      var height = y2 - y1;
+      if (width <= 0 || height <= 0) {
+        return null;
+      }
+      return { x: x1, y: y1, width: width, height: height };
+    }
+
+    function pushRegion(el, category) {
+      if (!el || hasHiddenOrInertAncestor(el)) {
+        return;
+      }
+      var clamped = clampViewportRect(el.getBoundingClientRect());
+      if (!clamped) {
+        return;
+      }
+      regions.push({
+        x: clamped.x,
+        y: clamped.y,
+        width: clamped.width,
+        height: clamped.height,
+        category: category
+      });
+      sensitiveTargets.push({ el: el, rect: clamped });
+    }
+
+    function parseCssAlpha(colorStr) {
+      var raw = String(colorStr || "").trim().toLowerCase();
+      if (!raw || raw === "transparent") {
+        return 0;
+      }
+      var slashMatch = raw.match(/rgba?\([^/]+\/\s*([0-9.]+%?)\s*\)/);
+      if (slashMatch) {
+        var slashAlpha = slashMatch[1];
+        if (slashAlpha.slice(-1) === "%") {
+          return Math.max(0, Math.min(1, parseFloat(slashAlpha) / 100));
+        }
+        return Math.max(0, Math.min(1, parseFloat(slashAlpha)));
+      }
+      var rgbaMatch = raw.match(/^rgba\(\s*[^,]+,\s*[^,]+,\s*[^,]+,\s*([0-9.]+)\s*\)$/);
+      if (rgbaMatch) {
+        var a = parseFloat(rgbaMatch[1]);
+        return isFinite(a) ? Math.max(0, Math.min(1, a)) : 0;
+      }
+      if (/^rgb\(/.test(raw) || raw.charAt(0) === "#") {
+        return 1;
+      }
+      return 1;
+    }
+
+    function rectsOverlap(a, b) {
+      return (
+        a.x < b.x + b.width &&
+        a.x + a.width > b.x &&
+        a.y < b.y + b.height &&
+        a.y + a.height > b.y
+      );
+    }
+
+    var secretKeywordRe = /(password|passcode|secret|token|\bpin\b|\botp\b|api[_ -]?key|auth[_ -]?code)/i;
+    var financialKeywordRe = /(card.?number|credit.?card|debit.?card|\bcvv\b|\bcvc\b|security.?code|expir|\biban\b|routing.?number|account.?number|billing)/i;
+    var piiKeywordRe = /(e-?mail|phone|mobile|\bssn\b|social.?security|national.?id|passport|tax.?id|\bdob\b|birth|address|street|postal|\bzip\b)/i;
+    var emailValueRe = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/;
+    var ssnValueRe = /\b\d{3}-\d{2}-\d{4}\b/;
+    var cardValueRe = /\b(?:\d[ -]*?){13,19}\b/;
+    var phoneValueRe = /(?:\+\d{1,3}[\s.-]?)?\(?\d{3}\)?[\s.-]?\d{3}[\s.-]?\d{4}/;
+
+    function scanRoot(rootNode, depth) {
+      if (!rootNode || depth > 6 || typeof rootNode.querySelectorAll !== "function") {
+        return;
+      }
+      // 1. Notifications / toasts / banners
+      Array.prototype.slice.call(
+        rootNode.querySelectorAll(
+          "[role='alert'],[role='status'],[aria-live='polite'],[aria-live='assertive']," +
+          ".toast,.snackbar,.notification,.alert,[class*='toast' i],[class*='banner' i],[class*='notification' i],[class*='snackbar' i]"
+        )
+      ).forEach(function (el) {
+        pushRegion(el, "notification");
+      });
+
+      // 2. Inputs, fields & semantic PII/financial/secret attributes
+      Array.prototype.slice.call(
+        rootNode.querySelectorAll("input,textarea,select,[contenteditable='true'],td,th,dd")
+      ).forEach(function (el) {
+        if (hasHiddenOrInertAncestor(el)) {
+          return;
+        }
+        var tag = el.tagName ? el.tagName.toLowerCase() : "";
+        var inputType = tag === "input" ? normalizedText(el.getAttribute("type") || "text").toLowerCase() : "";
+        var auto = normalizedText(el.getAttribute("autocomplete")).toLowerCase();
+        var hint = [
+          el.getAttribute("name"),
+          el.getAttribute("id"),
+          el.getAttribute("placeholder"),
+          el.getAttribute("aria-label"),
+          getLabel(el)
+        ].filter(Boolean).join(" ");
+
+        if (
+          inputType === "password" ||
+          auto.indexOf("password") !== -1 ||
+          auto === "one-time-code" ||
+          secretKeywordRe.test(hint)
+        ) {
+          pushRegion(el, "password_secret");
+        } else if (auto.indexOf("cc-") === 0 || financialKeywordRe.test(hint)) {
+          pushRegion(el, "financial");
+        } else if (
+          inputType === "email" ||
+          inputType === "tel" ||
+          piiKeywordRe.test(hint) ||
+          tag === "td"
+        ) {
+          var fieldText = tag === "td" ? normalizedText(el.textContent) : (
+            normalizedText(el.value) + " " + normalizedText(el.textContent)
+          );
+          if (
+            inputType === "email" ||
+            inputType === "tel" ||
+            piiKeywordRe.test(hint) ||
+            emailValueRe.test(fieldText) ||
+            ssnValueRe.test(fieldText) ||
+            phoneValueRe.test(fieldText) ||
+            cardValueRe.test(fieldText)
+          ) {
+            pushRegion(el, cardValueRe.test(fieldText) ? "financial" : "pii");
+          }
+        }
+
+        // Capture non-password text/value candidates for local Python-side SecretRedactor matching
+        if (inputType !== "password" && textCandidates.length < 400) {
+          var rawCandidate = normalizedText(el.value || el.textContent).slice(0, 300);
+          var clamped = clampViewportRect(el.getBoundingClientRect());
+          if (rawCandidate && clamped) {
+            textCandidates.push({ rect: clamped, text: rawCandidate });
+          }
+        }
+      });
+
+      // 3. Visible text pattern scan + nested frames/shadow roots + uninspectable surfaces
+      Array.prototype.slice.call(rootNode.querySelectorAll("*")).forEach(function (node) {
+        if (hasHiddenOrInertAncestor(node)) {
+          return;
+        }
+        var tag = node.tagName ? node.tagName.toLowerCase() : "";
+        if (
+          node.children &&
+          node.children.length === 0 &&
+          tag !== "script" &&
+          tag !== "style"
+        ) {
+          var txt = normalizedText(node.textContent);
+          if (txt) {
+            if (cardValueRe.test(txt)) {
+              pushRegion(node, "financial");
+            } else if (emailValueRe.test(txt) || ssnValueRe.test(txt) || phoneValueRe.test(txt)) {
+              pushRegion(node, "pii");
+            }
+            if (textCandidates.length < 400) {
+              var candRect = clampViewportRect(node.getBoundingClientRect());
+              if (candRect) {
+                textCandidates.push({ rect: candRect, text: txt.slice(0, 300) });
+              }
+            }
+          }
+        }
+
+        if (node.shadowRoot) {
+          scanRoot(node.shadowRoot, depth + 1);
+        } else if (tag.indexOf("-") !== -1) {
+          var hostRect = clampViewportRect(node.getBoundingClientRect());
+          if (hostRect && node.children.length === 0 && !normalizedText(node.textContent)) {
+            uninspectableRegions.push({
+              kind: "closed_shadow_host",
+              rect: hostRect
+            });
+          }
+        }
+
+        if (tag === "iframe" || tag === "frame") {
+          var frameRect = clampViewportRect(node.getBoundingClientRect());
+          var frameDoc = null;
+          try {
+            frameDoc = node.contentDocument || null;
+          } catch (err) {
+            frameDoc = null;
+          }
+          if (frameDoc && frameDoc.documentElement) {
+            scanRoot(frameDoc, depth + 1);
+          } else if (frameRect) {
+            uninspectableRegions.push({
+              kind: "cross_origin_iframe",
+              rect: frameRect
+            });
+          }
+        }
+
+        if (
+          depth === 0 &&
+          tag &&
+          ["html", "body", "head", "script", "style", "header", "nav", "main", "footer"].indexOf(tag) === -1
+        ) {
+          overlayCandidates.push(node);
+        }
+      });
+    }
+
+    scanRoot(document, 0);
+
+    overlayCandidates.forEach(function (node) {
+      var tag = node.tagName ? node.tagName.toLowerCase() : "";
+      if (
+        typeof node.matches === "function" &&
+        node.matches(
+          "[role='dialog'],[aria-modal='true'],dialog[open]," +
+          "[role='alert'],[role='status'],[aria-live='polite'],[aria-live='assertive']," +
+          ".toast,.snackbar,.notification,.alert,[class*='toast' i],[class*='banner' i],[class*='notification' i],[class*='snackbar' i]"
+        )
+      ) {
+        return;
+      }
+      var style = window.getComputedStyle(node);
+      var position = String(style.position || "").toLowerCase();
+      if (position !== "fixed" && position !== "sticky" && position !== "absolute") {
+        return;
+      }
+      var zIndex = parseInt(style.zIndex, 10);
+      if (!isFinite(zIndex) || zIndex < 100) {
+        return;
+      }
+      var opacity = parseFloat(style.opacity || "1");
+      if (!isFinite(opacity) || opacity < 0.8) {
+        return;
+      }
+      var overlayRect = clampViewportRect(node.getBoundingClientRect());
+      if (!overlayRect || overlayRect.width < 60 || overlayRect.height < 60) {
+        return;
+      }
+      var bgAlpha = parseCssAlpha(style.backgroundColor);
+      var hasBgImage = Boolean(style.backgroundImage && style.backgroundImage !== "none");
+      var isPluginOrMedia = tag === "object" || tag === "embed" || tag === "video";
+      var isCanvas = tag === "canvas";
+      if (bgAlpha < 0.8 && !hasBgImage && !isPluginOrMedia && !isCanvas) {
+        return;
+      }
+      var occludesSensitive = sensitiveTargets.some(function (target) {
+        return (
+          rectsOverlap(overlayRect, target.rect) &&
+          !node.contains(target.el) &&
+          !target.el.contains(node)
+        );
+      });
+      if (isCanvas) {
+        if (occludesSensitive) {
+          uninspectableRegions.push({
+            kind: "opaque_overlay",
+            reason: "opaque_overlay",
+            rect: overlayRect
+          });
+        }
+        return;
+      }
+      var isEmptyFloatingLayer = node.children.length === 0 && !normalizedText(node.textContent);
+      if (isPluginOrMedia || isEmptyFloatingLayer || occludesSensitive) {
+        uninspectableRegions.push({
+          kind: "opaque_overlay",
+          reason: "opaque_overlay",
+          rect: overlayRect
+        });
+      }
+    });
+    return {
+      viewport: {
+        width: vw,
+        height: vh,
+        dpr: dpr,
+        scroll_x: Number(window.scrollX || 0),
+        scroll_y: Number(window.scrollY || 0)
+      },
+      regions: regions,
+      text_candidates: textCandidates,
+      uninspectable_regions: uninspectableRegions
+    };
+  }
+
+  function distill() {
+    var elements = [];
+    var seenKeys = {};
+    var closedShadowHosts = [];
+    var crossOriginIframes = [];
+    var virtualizedContainers = detectVirtualizedContainers(document);
+    var visualControls = [];
+    var seenVisual = {};
+
+    function evaluateInDoc(doc, xpath) {
+      try {
+        var res = doc.evaluate(
+          xpath,
+          doc,
+          null,
+          XPathResult.ORDERED_NODE_SNAPSHOT_TYPE,
+          null
+        );
+        return res.snapshotLength;
+      } catch (err) {
+        return 0;
+      }
+    }
+
+    function buildDocXPath(doc, element) {
+      var original = buildLocator(element);
+      if (original && evaluateInDoc(doc, original.value) === 1) {
+        return original;
+      }
+      return null;
+    }
+
+    function collectFromRoot(rootNode, contextChain, ownerDoc) {
+      var inShadow = contextChain.some(function (hop) { return hop.type === "shadow"; });
+      var inIframe = contextChain.some(function (hop) { return hop.type === "iframe"; });
+      var candidates = Array.prototype.slice.call(
+        rootNode.querySelectorAll(
+          "a,button,input,select,textarea,[role='button'],[role='link'],[role='tab']," +
+          "[role='checkbox'],[role='option'],[role='combobox'],[role='listbox']," +
+          "[role='menuitem'],[role='treeitem'],[role='radio'],[role='switch'],[contenteditable='true']"
+        )
+      );
+      var interactableCandidates = candidates.filter(function (element) {
+        return isInteractable(element);
+      });
+      var activeModalRoots = [];
+      if (typeof rootNode.querySelectorAll === "function") {
+        var modalNodes = Array.prototype.slice.call(
+          rootNode.querySelectorAll("[role='dialog'],[aria-modal='true'],dialog[open]")
+        );
+        activeModalRoots = modalNodes.filter(function (modal) {
+          if (!isVisibleModalContainer(modal)) {
+            return false;
+          }
+          return interactableCandidates.some(function (el) {
+            return modal.contains(el);
+          });
+        });
+      }
+
+      interactableCandidates.forEach(function (element) {
+        var rect = element.getBoundingClientRect();
+        var obstruction = getObstruction(element, rect);
+        var locator = null;
+        var locatorType = "xpath";
+        if (inShadow) {
+          // Strict W3C Shadow DOM rule: CSS-only inside shadow roots, never XPath
+          locator = buildCssLocator(element, rootNode);
+          locatorType = "css";
+        } else if (inIframe) {
+          locator = buildDocXPath(ownerDoc, element) || buildCssLocator(element, rootNode);
+          locatorType = locator && locator.type === "css_structural" || (locator && locator.value.charAt(0) !== "/")
+            ? "css"
+            : "xpath";
+        } else {
+          locator = buildLocator(element);
+          locatorType = "xpath";
+        }
+        if (!locator) {
+          return;
+        }
+        var chainKey = JSON.stringify(contextChain) + "::" + locatorType + "::" + locator.value;
+        if (seenKeys[chainKey]) {
+          return;
+        }
+        seenKeys[chainKey] = true;
+        var accessibleName = getLabel(element);
+        var stateFlags = getStateFlags(element, activeModalRoots);
+        var a11y = getAccessibilityDetails(element, rootNode);
+        elements.push({
+          id: elements.length,
+          tag: element.tagName.toLowerCase(),
+          role: getRole(element),
+          accessible_name: accessibleName,
+          visible_label: getLabel(element),
+          item_context: getItemContext(element, accessibleName),
+          context_container: getContextContainer(element),
+          landmark: getLandmark(element),
+          href: element.tagName.toLowerCase() === "a"
+            ? element.getAttribute("href")
+            : null,
+          "data-testid": element.getAttribute("data-testid"),
+          "data-cy": element.getAttribute("data-cy"),
+          id_attribute: element.id || null,
+          name: element.getAttribute("name"),
+          type: element.getAttribute("type"),
+          placeholder: element.getAttribute("placeholder"),
+          normalized_text: normalizedText(element.textContent),
+          locator_type: locatorType,
+          locator: locator.value,
+          rule_tier: locator.rule_tier,
+          match_count: locator.match_count,
+          stability_score: locator.stability_score,
+          visible: true,
+          enabled: true,
+          unobstructed: !obstruction.obstructed,
+          obstruction_reason: obstruction.reason,
+          checked: stateFlags.checked,
+          selected: stateFlags.selected,
+          expanded: stateFlags.expanded,
+          in_modal: stateFlags.in_modal,
+          required: stateFlags.required,
+          disabled: stateFlags.disabled,
+          in_shadow: inShadow,
+          in_iframe: inIframe,
+          context_chain: contextChain.slice(),
+          aria_expanded: a11y.aria_expanded,
+          aria_controls: a11y.aria_controls,
+          aria_controls_role: a11y.aria_controls_role,
+          aria_activedescendant: a11y.aria_activedescendant,
+          aria_activedescendant_label: a11y.aria_activedescendant_label,
+          aria_haspopup: a11y.aria_haspopup
+        });
+      });
+
+      collectVisualControls(rootNode, contextChain, visualControls, seenVisual);
+
+      // Traverse nested open Shadow Roots and same-origin iframes (depth cap 6)
+      if (contextChain.length >= 6) {
+        return;
+      }
+      var allNodes = Array.prototype.slice.call(rootNode.querySelectorAll("*"));
+      allNodes.forEach(function (node) {
+        if (node.shadowRoot) {
+          var hostCss = buildCssLocator(node, rootNode);
+          if (hostCss && !hasHiddenOrInertAncestor(node)) {
+            collectFromRoot(
+              node.shadowRoot,
+              contextChain.concat([{
+                type: "shadow",
+                locator: hostCss.value,
+                strategy: "css"
+              }]),
+              ownerDoc
+            );
+          }
+        } else if (
+          node.tagName &&
+          node.tagName.indexOf("-") !== -1 &&
+          !hasHiddenOrInertAncestor(node)
+        ) {
+          var hostRect = node.getBoundingClientRect();
+          if (
+            hostRect.width > 0 &&
+            hostRect.height > 0 &&
+            node.children.length === 0 &&
+            !normalizedText(node.textContent)
+          ) {
+            var closedCss = buildCssLocator(node, rootNode);
+            closedShadowHosts.push({
+              tag: node.tagName.toLowerCase(),
+              id_attribute: node.id || null,
+              locator: closedCss ? closedCss.value : "",
+              context_chain: contextChain.slice(),
+              reason: "Closed or inaccessible shadowRoot detected; traversal unsupported"
+            });
+          }
+        }
+
+        var nodeTag = node.tagName ? node.tagName.toLowerCase() : "";
+        if ((nodeTag === "iframe" || nodeTag === "frame") && !hasHiddenOrInertAncestor(node)) {
+          var frameCss = buildCssLocator(node, rootNode);
+          if (!frameCss) {
+            return;
+          }
+          var frameHop = {
+            type: "iframe",
+            locator: frameCss.value,
+            strategy: "css"
+          };
+          var childChain = contextChain.concat([frameHop]);
+          var accessibleDoc = null;
+          try {
+            accessibleDoc = node.contentDocument || null;
+          } catch (securityErr) {
+            accessibleDoc = null;
+          }
+          if (accessibleDoc && accessibleDoc.documentElement) {
+            collectFromRoot(accessibleDoc, childChain, accessibleDoc);
+          } else {
+            var frameSrc = normalizedText(node.getAttribute("src"));
+            if (frameSrc && frameSrc.indexOf("javascript:") !== 0) {
+              crossOriginIframes.push({
+                locator: frameCss.value,
+                strategy: "css",
+                context_chain: childChain,
+                inside_shadow: inShadow,
+                accessible_via_dom: false
+              });
+            }
+          }
+        }
+      });
+    }
+
+    collectFromRoot(document, [], document);
 
     window.__AI_QA_SNAPSHOT_VERSION__ = snapshotVersion + 1;
     window.__AI_QA_MUTATION_VERSION__ = mutationVersion;
     return {
       snapshot_id: "page_" + String(window.__AI_QA_SNAPSHOT_VERSION__).padStart(3, "0"),
       mutation_version: mutationVersion,
-      elements: elements
+      elements: elements,
+      closed_shadow_hosts: closedShadowHosts,
+      cross_origin_iframes: crossOriginIframes,
+      virtualized_containers: virtualizedContainers,
+      visual_controls: visualControls
     };
   }
 
@@ -855,7 +1679,9 @@
   window.__AI_QA_DOM_DISTILLER__ = {
     distill: distill,
     installMutationObserver: installMutationObserver,
-    readMutationSignal: readMutationSignal
+    readMutationSignal: readMutationSignal,
+    readVirtualizedRows: readVirtualizedRows,
+    extractSensitiveRegions: extractSensitiveRegions
   };
 
   installNavigationProtection();

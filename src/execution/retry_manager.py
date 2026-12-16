@@ -108,3 +108,79 @@ class RetryManager:
         }:
             return RetryDecision(True, "CONTINUE", "Safe retry after DOM refresh")
         return RetryDecision(False, "FAIL", "No safe retry path")
+
+    def decide_reconciled(
+        self,
+        risk: RiskClass,
+        dispatch_state: DispatchState,
+        retry_count: int,
+        reconciliation_outcome: Literal[
+            "CONFIRMED_COMPLETED",
+            "CONFIRMED_NOT_EXECUTED",
+            "UNKNOWN",
+        ],
+        error: BaseException | str | None = None,
+        category: ErrorCategory | None = None,
+        *,
+        idempotent_permitted: bool = False,
+    ) -> RetryDecision:
+        if dispatch_state != "dispatched_outcome_unknown":
+            return self.decide(
+                risk,
+                dispatch_state,
+                retry_count,
+                error=error,
+                category=category,
+            )
+        resolved_category = category or (
+            self.classify_error(error) if error is not None else ErrorCategory.UNKNOWN
+        )
+        if reconciliation_outcome == "CONFIRMED_COMPLETED":
+            return RetryDecision(
+                False,
+                "CONTINUE",
+                "Reconciliation confirmed action already completed",
+            )
+        if reconciliation_outcome == "UNKNOWN":
+            return RetryDecision(
+                False,
+                "NEED_HUMAN",
+                "Unknown business outcome after reconciliation",
+            )
+        # CONFIRMED_NOT_EXECUTED: retry ONLY when idempotency and authorization permit
+        if risk == "destructive":
+            return RetryDecision(
+                False,
+                "NEED_HUMAN",
+                "Destructive action automatic retry blocked",
+            )
+        if not idempotent_permitted:
+            return RetryDecision(
+                False,
+                "NEED_HUMAN" if risk == "state_changing" else "FAIL",
+                "Idempotency and authorization policy blocks automatic retry",
+            )
+        if resolved_category in {
+            ErrorCategory.AUTH_VALIDATION,
+            ErrorCategory.MCP_DISCONNECTED,
+            ErrorCategory.UNKNOWN,
+        }:
+            return RetryDecision(
+                False,
+                "FAIL",
+                f"Failure category blocks retry: {resolved_category.value}",
+            )
+        if retry_count >= self.max_retries:
+            return RetryDecision(False, "NEED_HUMAN", "Retry limit reached")
+        if resolved_category in {
+            ErrorCategory.NO_SUCH_ELEMENT,
+            ErrorCategory.STALE_ELEMENT,
+            ErrorCategory.CLICK_INTERCEPTED,
+            ErrorCategory.TIMEOUT,
+        }:
+            return RetryDecision(
+                True,
+                "CONTINUE",
+                "Safe retry authorized after CONFIRMED_NOT_EXECUTED reconciliation",
+            )
+        return RetryDecision(False, "NEED_HUMAN", "No safe retry path")

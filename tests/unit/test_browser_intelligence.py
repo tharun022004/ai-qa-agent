@@ -497,7 +497,7 @@ def test_payload_prioritizes_navigation_links_over_footer_tag_cloud_at_row_limit
         if line.partition("|")[0].isdigit() and "|" in line
     ]
 
-    assert len(rows) == 120
+    assert len(rows) == 90
     assert "125|a|Books [nav]" in rows
     assert manager.get_element_metadata(snapshot_id, 125)["match_count"] == 1
 
@@ -556,11 +556,11 @@ def test_search_goals_retain_relevant_form_controls_at_row_limit(goal):
         if line.partition("|")[0].isdigit() and "|" in line
     ]
 
-    assert len(rows) == 120
+    assert len(rows) == 90
     assert "140|input|Search store [header]" in rows
     assert "141|button|Search [header]" in rows
-    assert rows.index("140|input|Search store [header]") < 120
-    assert rows.index("141|button|Search [header]") < 120
+    assert rows.index("140|input|Search store [header]") < 90
+    assert rows.index("141|button|Search [header]") < 90
 
 
 def test_text_input_static_value_is_valid_semantic_name(locator_engine):
@@ -656,6 +656,10 @@ def test_dom_distiller_file_exists_and_is_readable():
     assert "function installNavigationProtection" in content
     assert "event.stopImmediatePropagation()" in content
     assert "href: element.tagName.toLowerCase() === \"a\"" in content
+    assert "function isVisibleModalContainer" in content
+    assert "aria-hidden" in content
+    assert "parseFloat(style.opacity || \"1\") === 0" in content
+    assert "function getStateFlags" in content
 
 
 def test_dom_distiller_javascript_syntax():
@@ -668,3 +672,202 @@ def test_dom_distiller_javascript_syntax():
     )
 
     assert result.returncode == 0, result.stderr
+
+
+def test_snapshot_emits_non_default_state_flags_only():
+    manager = SnapshotManager()
+    snapshot_id = manager.create_snapshot([
+        element(
+            "//*[@id='agree']",
+            tag="input",
+            role="checkbox",
+            accessible_name="Agree",
+            visible_label="Agree",
+            checked=True,
+            required=True,
+        ),
+        element(
+            "//*[@id='plain']",
+            tag="button",
+            role="button",
+            accessible_name="Plain",
+            visible_label="Plain",
+        ),
+    ])
+
+    payload = manager.format_llm_payload(
+        snapshot_id,
+        goal="Complete form",
+        current_url="https://staging.example.com/form",
+    )
+
+    assert "0|input|Agree|[checked,required]" in payload
+    assert "1|button|Plain\n" in payload or payload.splitlines()[-2] == "1|button|Plain"
+
+
+def test_snapshot_scopes_to_visible_modal_and_falls_back_to_full_page_on_retry():
+    manager = SnapshotManager()
+    elements = [
+        element(
+            f"//*[@id='bg-{idx}']",
+            tag="a",
+            role="link",
+            accessible_name=f"Background {idx}",
+            visible_label=f"Background {idx}",
+            landmark="nav" if idx % 2 == 0 else "footer",
+            in_modal=False,
+        )
+        for idx in range(105)
+    ]
+    elements.append(
+        element(
+            "//*[@id='confirm-modal']",
+            tag="button",
+            role="button",
+            accessible_name="Confirm",
+            visible_label="Confirm",
+            landmark="main",
+            in_modal=True,
+        )
+    )
+    snapshot_id = manager.create_snapshot(elements)
+
+    default_payload = manager.format_llm_payload(
+        snapshot_id,
+        goal="Confirm dialog",
+        current_url="https://staging.example.com/orders",
+        retry_turn=False,
+    )
+    assert "MODAL_SCOPE: active_dialog_only" in default_payload
+    assert "105|button|Confirm [main]|[in-modal]" in default_payload
+    assert "Background 0" not in default_payload
+    omitted_line = next(
+        line for line in default_payload.splitlines()
+        if line.startswith("ELEMENTS_OMITTED:")
+    )
+    assert "ELEMENTS_OMITTED: 105 (landmarks:" in omitted_line
+    assert "nav=" in omitted_line
+    assert "footer=" in omitted_line
+
+    retry_payload = manager.format_llm_payload(
+        snapshot_id,
+        goal="Confirm dialog",
+        current_url="https://staging.example.com/orders",
+        retry_turn=True,
+    )
+    retry_rows = [
+        line for line in retry_payload.splitlines()
+        if line.partition("|")[0].isdigit() and "|" in line
+    ]
+    assert "MODAL_SCOPE: active_dialog_only" not in retry_payload
+    assert "Background 0" in retry_payload
+    assert "105|button|Confirm [main]|[in-modal]" in retry_payload
+    assert len(retry_rows) == 106
+
+
+def test_locator_engine_css_shadow_validation_and_context_snapshot_flags(locator_engine):
+    from src.browser.capability_matrix import BrowserCapabilityMatrix
+    from src.models.ir import ContextHop
+
+    css_loc, tier = locator_engine.build_css_locator({
+        "tag": "button",
+        "role": "button",
+        "accessible_name": "Save",
+        "data-testid": "shadow-save",
+    })
+    assert css_loc.type == "css"
+    assert css_loc.value == '[data-testid="shadow-save"]'
+    assert tier == 1
+
+    chain = [
+        ContextHop(type="iframe", locator="iframe#app", strategy="css"),
+        ContextHop(type="shadow", locator="my-widget", strategy="css"),
+    ]
+    assert locator_engine.validate_context_chain(chain, css_loc) == chain
+
+    xpath_loc = LocatorMetadata(type="xpath", value="//button", stability_score="LOW", rule_tier=8)
+    with pytest.raises(Exception, match="type='css'"):
+        locator_engine.validate_context_chain(chain, xpath_loc)
+
+    manager = SnapshotManager()
+    sid = manager.create_snapshot([
+        {
+            "tag": "button",
+            "role": "button",
+            "accessible_name": "Toggle menu",
+            "visible_label": "Toggle menu",
+            "locator_type": "css",
+            "locator": '[data-testid="toggle"]',
+            "rule_tier": 1,
+            "stability_score": "HIGH",
+            "aria_expanded": "true",
+            "aria_controls": "menu-list",
+            "context_chain": [hop.model_dump() for hop in chain],
+        }
+    ])
+    payload = manager.format_llm_payload(sid, "Open menu", "https://staging.example.com")
+    assert "0|button|Toggle menu|[expanded,in-shadow,in-iframe]" in payload
+    assert "//@" not in payload
+
+    # Guardrail #3: Capability matrix reports unsupported for closed Shadow DOM and
+    # never marks mocked/unverified capabilities as supported
+    matrix = BrowserCapabilityMatrix.evaluate(
+        accessibility_source="js_fallback",
+        closed_shadow_detected=True,
+    )
+    assert set(matrix.keys()) == {
+        "open_shadow_dom",
+        "closed_shadow_dom",
+        "same_origin_iframe",
+        "cross_origin_iframe",
+        "nested_iframe_shadow_dom",
+        "accessibility_inspection",
+        "virtualized_tables",
+        "canvas_controls",
+    }
+    assert matrix["closed_shadow_dom"].status == "unsupported"
+    assert matrix["open_shadow_dom"].status == "partially_supported"
+    assert matrix["same_origin_iframe"].status == "partially_supported"
+    assert matrix["cross_origin_iframe"].status == "partially_supported"
+    assert matrix["nested_iframe_shadow_dom"].status == "partially_supported"
+    assert matrix["accessibility_inspection"].status == "partially_supported"
+    assert matrix["virtualized_tables"].status == "partially_supported"
+    assert matrix["canvas_controls"].status == "partially_supported"
+
+    unredacted_matrix = BrowserCapabilityMatrix.evaluate(
+        visual_redaction_configured=False,
+    )
+    assert unredacted_matrix["canvas_controls"].status == "unsupported"
+
+    # Even with all live_*_verified flags enabled, structural limits remain guarded
+    live_matrix = BrowserCapabilityMatrix.evaluate(
+        accessibility_source="mcp_resource",
+        live_open_shadow_verified=True,
+        live_same_origin_iframe_verified=True,
+        live_cross_origin_iframe_verified=True,
+        live_nested_chain_verified=True,
+        live_accessibility_verified=True,
+        live_virtualized_verified=True,
+        live_canvas_visual_verified=True,
+        visual_redaction_configured=True,
+        closed_shadow_detected=True,
+    )
+    assert live_matrix["closed_shadow_dom"].status == "unsupported"
+    assert live_matrix["cross_origin_iframe"].status == "partially_supported"
+    assert live_matrix["virtualized_tables"].status == "partially_supported"
+    assert live_matrix["open_shadow_dom"].status == "supported"
+    assert live_matrix["same_origin_iframe"].status == "supported"
+    assert live_matrix["nested_iframe_shadow_dom"].status == "supported"
+    assert live_matrix["accessibility_inspection"].status == "supported"
+    assert live_matrix["canvas_controls"].status == "supported"
+
+    distiller_text = Path("src/browser/dom_distiller.js").read_text(encoding="utf-8")
+    assert "function buildCssLocator" in distiller_text
+    assert "function getAccessibilityDetails" in distiller_text
+    assert "function detectVirtualizedContainers" in distiller_text
+    assert "function readVirtualizedRows" in distiller_text
+    assert "function collectVisualControls" in distiller_text
+    assert "function extractSensitiveRegions" in distiller_text
+    assert "closed_shadow_hosts" in distiller_text
+    assert "cross_origin_iframes" in distiller_text
+    assert "visual_controls" in distiller_text

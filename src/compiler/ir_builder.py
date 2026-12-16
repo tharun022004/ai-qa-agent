@@ -6,7 +6,7 @@ from urllib.parse import urlparse
 from pydantic import ValidationError
 
 from src.models.action_log import WorkflowExecutionLog
-from src.models.ir import IRAssertion, IRLocator, IRStep, TestWorkflowIR
+from src.models.ir import ContextHop, IRAssertion, IRLocator, IRStep, TestWorkflowIR
 from src.models.workflow import WorkflowInput
 
 
@@ -60,10 +60,13 @@ class IRBuilder:
             step.step_id: _page_name(step.page_url)
             for step in log.steps
         }
-        selector_pages: dict[tuple[str, str], set[str]] = {}
+        def _chain_key(chain: list[ContextHop]) -> tuple[tuple[str, str, str], ...]:
+            return tuple((hop.type, hop.strategy, hop.locator) for hop in chain)
+
+        selector_pages: dict[tuple[str, str, tuple[tuple[str, str, str], ...]], set[str]] = {}
         for step in log.steps:
             selector_pages.setdefault(
-                (step.locator.type, step.locator.value),
+                (step.locator.type, step.locator.value, _chain_key(step.context_chain)),
                 set(),
             ).add(_page_name(step.page_url))
         for assertion in log.assertions:
@@ -75,7 +78,11 @@ class IRBuilder:
                 else page_by_step_id.get(assertion.step_id, _page_name(start_url))
             )
             selector_pages.setdefault(
-                (assertion.locator.type, assertion.locator.value),
+                (
+                    assertion.locator.type,
+                    assertion.locator.value,
+                    _chain_key(assertion.context_chain),
+                ),
                 set(),
             ).add(page)
         shared_selectors = {
@@ -84,7 +91,9 @@ class IRBuilder:
             if len(pages_for_selector) > 1
         }
 
-        locator_by_selector: dict[tuple[str, str, str], IRLocator] = {}
+        locator_by_selector: dict[
+            tuple[str, str, str, tuple[tuple[str, str, str], ...]], IRLocator
+        ] = {}
         ir_steps: list[IRStep] = []
         ir_locators: list[IRLocator] = []
 
@@ -92,11 +101,13 @@ class IRBuilder:
             page: str,
             locator_type: str,
             locator_value: str,
+            context_chain: list[ContextHop],
         ) -> IRLocator:
-            selector = (locator_type, locator_value)
+            chain_key = _chain_key(context_chain)
+            selector = (locator_type, locator_value, chain_key)
             component = "SharedUiComponent" if selector in shared_selectors else None
             owner = component or page
-            selector_key = (owner, locator_type, locator_value)
+            selector_key = (owner, locator_type, locator_value, chain_key)
             locator = locator_by_selector.get(selector_key)
             if locator is None:
                 locator = IRLocator(
@@ -105,6 +116,7 @@ class IRBuilder:
                     component=component,
                     type=locator_type,
                     value=locator_value,
+                    context_chain=list(context_chain),
                 )
                 locator_by_selector[selector_key] = locator
                 ir_locators.append(locator)
@@ -118,6 +130,7 @@ class IRBuilder:
                 page,
                 step.locator.type,
                 step.locator.value,
+                step.context_chain,
             )
             ir_steps.append(
                 IRStep(
@@ -128,6 +141,7 @@ class IRBuilder:
                     locator_ref=locator.locator_ref,
                     value_ref=step.value_ref,
                     value=step.value,
+                    context_chain=list(step.context_chain),
                 )
             )
 
@@ -145,6 +159,7 @@ class IRBuilder:
                     page,
                     assertion.locator.type,
                     assertion.locator.value,
+                    assertion.context_chain,
                 )
                 locator_ref = locator.locator_ref
                 assertion_component = locator.component
@@ -176,6 +191,7 @@ class IRBuilder:
                     attribute=assertion.attribute,
                     operator=assertion.operator,
                     expected=assertion.expected,
+                    context_chain=list(assertion.context_chain),
                 )
             )
 

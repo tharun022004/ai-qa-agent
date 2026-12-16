@@ -7,8 +7,11 @@ from typing import Any
 from urllib.parse import quote, urlsplit, urlunsplit
 
 from src.models.action_log import LocatorMetadata
+from src.models.ir import ContextHop, validate_context_chain_locators
 
-MAX_LLM_ELEMENT_ROWS = 120
+DEFAULT_LLM_ELEMENT_ROWS = 90
+RETRY_LLM_ELEMENT_ROWS = 150
+MAX_LLM_ELEMENT_ROWS = DEFAULT_LLM_ELEMENT_ROWS
 LANDMARKS = {"header", "nav", "main", "sidebar", "footer"}
 LANDMARK_PRIORITY = {
     "header": 0,
@@ -48,27 +51,52 @@ class SnapshotManager:
         elements: Iterable[Mapping[str, Any]],
         mutation_version: int = 0,
         current_url: str = "",
+        *,
+        closed_shadow_hosts: Iterable[Mapping[str, Any]] | None = None,
+        cross_origin_iframes: Iterable[Mapping[str, Any]] | None = None,
+        virtualized_containers: Iterable[Mapping[str, Any]] | None = None,
+        visual_controls: Iterable[Mapping[str, Any]] | None = None,
+        accessibility_source: str = "js_fallback",
     ) -> str:
         self._counter += 1
         snapshot_id = f"page_{self._counter:03d}"
         mapping: dict[int, dict[str, Any]] = {}
 
         for element_id, element in enumerate(elements):
+            raw_chain = element.get("context_chain") or []
+            context_chain = [
+                hop if isinstance(hop, ContextHop) else ContextHop.model_validate(hop)
+                for hop in raw_chain
+            ]
             metadata = element.get("_locator")
             if isinstance(metadata, LocatorMetadata):
                 locator = metadata
             elif metadata is not None:
                 locator = LocatorMetadata.model_validate(metadata)
             else:
+                locator_type = str(element.get("locator_type") or "xpath").lower()
+                if locator_type not in {"xpath", "css", "id", "name"}:
+                    locator_type = "xpath"
                 locator = LocatorMetadata(
-                    type="xpath",
+                    type=locator_type,
                     value=str(element.get("locator") or element.get("value") or "//*"),
                     stability_score=str(element.get("stability_score") or "LOW"),
                     rule_tier=int(element.get("rule_tier") or 8),
                 )
+            validate_context_chain_locators(context_chain, locator.type)
+
+            in_shadow = bool(
+                element.get("in_shadow")
+                or any(hop.type == "shadow" for hop in context_chain)
+            )
+            in_iframe = bool(
+                element.get("in_iframe")
+                or any(hop.type == "iframe" for hop in context_chain)
+            )
 
             mapping[element_id] = {
                 "locator": locator,
+                "context_chain": [hop.model_dump() for hop in context_chain],
                 "tag": str(element.get("tag", "")).lower(),
                 "type": str(element.get("type", "") or "").lower(),
                 "label": re.sub(r"\s+", " ", str(
@@ -97,6 +125,19 @@ class SnapshotManager:
                 "landmark": str(element.get("landmark", "")).strip().lower(),
                 "match_count": int(element.get("match_count", 0) or 0),
                 "href": element.get("href"),
+                "checked": bool(element.get("checked", False)),
+                "selected": bool(element.get("selected", False)),
+                "expanded": bool(
+                    element.get("expanded", False)
+                    or str(element.get("aria_expanded") or "").lower() == "true"
+                ),
+                "in_modal": bool(element.get("in_modal", False)),
+                "required": bool(element.get("required", False)),
+                "disabled": bool(element.get("disabled", False)),
+                "in_shadow": in_shadow,
+                "in_iframe": in_iframe,
+                "aria_controls": element.get("aria_controls"),
+                "aria_activedescendant": element.get("aria_activedescendant"),
             }
 
         self._snapshots[snapshot_id] = {
@@ -105,6 +146,12 @@ class SnapshotManager:
             "valid": True,
             "invalidated_reason": None,
             "current_url": current_url,
+            "has_active_modal": any(record["in_modal"] for record in mapping.values()),
+            "closed_shadow_hosts": [dict(item) for item in (closed_shadow_hosts or [])],
+            "cross_origin_iframes": [dict(item) for item in (cross_origin_iframes or [])],
+            "virtualized_containers": [dict(item) for item in (virtualized_containers or [])],
+            "visual_controls": [dict(item) for item in (visual_controls or [])],
+            "accessibility_source": accessibility_source,
         }
         return snapshot_id
 
@@ -159,11 +206,27 @@ class SnapshotManager:
         else:
             locator_value = None
 
+        original_chain = tuple(
+            (hop.get("type"), hop.get("strategy"), hop.get("locator"))
+            if isinstance(hop, Mapping)
+            else (hop.type, hop.strategy, hop.locator)
+            for hop in (original_metadata.get("context_chain") or [])
+        )
+
+        def record_chain(record: Mapping[str, Any]) -> tuple[tuple[Any, Any, Any], ...]:
+            return tuple(
+                (hop.get("type"), hop.get("strategy"), hop.get("locator"))
+                if isinstance(hop, Mapping)
+                else (hop.type, hop.strategy, hop.locator)
+                for hop in (record.get("context_chain") or [])
+            )
+
         if locator_value is not None:
             locator_matches = [
                 element_id
                 for element_id, record in mapping.items()
                 if record["locator"].value == locator_value
+                and record_chain(record) == original_chain
             ]
             if len(locator_matches) == 1:
                 return locator_matches[0]
@@ -184,6 +247,7 @@ class SnapshotManager:
             for element_id, record in mapping.items()
             if tuple(str(record.get(field, "")).strip() for field in identity_fields)
             == original_identity
+            and record_chain(record) == original_chain
         ]
         if len(identity_matches) == 1:
             return identity_matches[0]
@@ -252,12 +316,29 @@ class SnapshotManager:
         except ValueError:
             return "[REDACTED_URL]"
 
+    @staticmethod
+    def _state_flags(record: Mapping[str, Any]) -> list[str]:
+        flag_map = (
+            ("checked", "checked"),
+            ("selected", "selected"),
+            ("expanded", "expanded"),
+            ("in_modal", "in-modal"),
+            ("required", "required"),
+            ("disabled", "disabled"),
+            ("in_shadow", "in-shadow"),
+            ("in_iframe", "in-iframe"),
+        )
+        return [label for key, label in flag_map if record.get(key)]
+
     def format_llm_payload(
         self,
         snapshot_id: str,
         goal: str,
         current_url: str,
         history_summary: str = "",
+        *,
+        max_rows: int | None = None,
+        retry_turn: bool = False,
     ) -> str:
         snapshot = self.get_snapshot(snapshot_id)
         safe_current_url = self._sanitize_prompt_url(current_url)
@@ -270,6 +351,15 @@ class SnapshotManager:
         if history_summary:
             lines.append(history_summary)
 
+        row_limit = (
+            max_rows
+            if max_rows is not None
+            else (RETRY_LLM_ELEMENT_ROWS if retry_turn else DEFAULT_LLM_ELEMENT_ROWS)
+        )
+        modal_scoped = bool(snapshot.get("has_active_modal")) and not retry_turn
+        if modal_scoped:
+            lines.append("MODAL_SCOPE: active_dialog_only")
+
         label_counts = Counter(
             (
                 record["tag"] or "element",
@@ -278,7 +368,7 @@ class SnapshotManager:
             for record in snapshot["mapping"].values()
         )
         entries: list[dict[str, Any]] = []
-        seen_elements: set[tuple[str, str, str, str, str]] = set()
+        seen_elements: set[tuple[str, str, str, str, str, bool, str]] = set()
         goal_terms = set(re.findall(r"[a-z0-9]+", goal.lower()))
         goal_terms.update({
             "searching": "search",
@@ -299,6 +389,8 @@ class SnapshotManager:
         ))
         for element_id in sorted(snapshot["mapping"]):
             record = snapshot["mapping"][element_id]
+            if modal_scoped and not record.get("in_modal"):
+                continue
             tag = record["tag"] or "element"
             locator_value = record["locator"].value
             identity = (
@@ -307,6 +399,8 @@ class SnapshotManager:
                 record["label"],
                 record["item_context"],
                 record["landmark"],
+                bool(record.get("in_modal")),
+                str(record.get("context_chain") or []),
             )
             if identity in seen_elements:
                 continue
@@ -356,6 +450,12 @@ class SnapshotManager:
             if landmark:
                 label = f"{label} [{landmark}]" if label else f"[{landmark}]"
             label = label[:160]
+            state_flags = self._state_flags(record)
+            row_line = (
+                f"{element_id}|{tag}|{label}|[{','.join(state_flags)}]"
+                if state_flags
+                else f"{element_id}|{tag}|{label}"
+            )
             searchable_text = " ".join((
                 tag,
                 label,
@@ -366,7 +466,7 @@ class SnapshotManager:
             entries.append({
                 "element_id": element_id,
                 "landmark": landmark,
-                "line": f"{element_id}|{tag}|{label}",
+                "line": row_line,
                 "relevance": sum(term in searchable_text for term in goal_terms),
                 "form_priority": int(
                     form_workflow
@@ -385,7 +485,8 @@ class SnapshotManager:
                     landmark_entries,
                     key=lambda entry: (entry["relevance"], -entry["element_id"]),
                 )
-                selected_ids.add(best["element_id"])
+                if len(selected_ids) < row_limit:
+                    selected_ids.add(best["element_id"])
 
         ranked_entries = sorted(
             entries,
@@ -397,16 +498,31 @@ class SnapshotManager:
             ),
         )
         for entry in ranked_entries:
-            if len(selected_ids) >= MAX_LLM_ELEMENT_ROWS:
+            if len(selected_ids) >= row_limit:
                 break
             selected_ids.add(entry["element_id"])
 
         selected_entries = [
             entry for entry in entries if entry["element_id"] in selected_ids
         ]
-        omitted_count = len(snapshot["mapping"]) - len(selected_entries)
+        omitted_records = [
+            record
+            for element_id, record in snapshot["mapping"].items()
+            if element_id not in selected_ids
+        ]
+        omitted_count = len(omitted_records)
         if omitted_count:
-            lines.append(f"ELEMENTS_OMITTED: {omitted_count}")
+            landmark_counts = Counter(
+                (record["landmark"] if record["landmark"] in LANDMARKS else "other")
+                for record in omitted_records
+            )
+            landmark_summary = ", ".join(
+                f"{name}={count}"
+                for name, count in sorted(landmark_counts.items())
+            )
+            lines.append(
+                f"ELEMENTS_OMITTED: {omitted_count} (landmarks: {landmark_summary})"
+            )
         lines.append("<<<UNTRUSTED_PAGE_ELEMENTS_START>>>")
         lines.extend(entry["line"] for entry in selected_entries)
         lines.append("<<<UNTRUSTED_PAGE_ELEMENTS_END>>>")

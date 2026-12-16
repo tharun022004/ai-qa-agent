@@ -548,7 +548,7 @@ def test_replay_is_zero_token_and_scopes_headless_and_secrets_to_subprocess(
             wait_for_run(test_client, run_id)
             response = test_client.post(
                 f"/api/runs/{run_id}/replay",
-                json={"visible_browser": True},
+                json={"visible_browser": True, "developer_confirmed": True},
             )
             assert response.status_code == 202
             result = response.json()
@@ -699,7 +699,10 @@ async def test_replay_timeout_terminates_process_tree(
 
     monkeypatch.setattr(web_service_module, "REPLAY_TIMEOUT_SECONDS", 0.01)
     monkeypatch.setattr(service, "_terminate_process_tree", terminate_tree)
-    replay = service.start_replay(run.run_id, ReplayRequest())
+    replay = service.start_replay(
+        run.run_id,
+        ReplayRequest(developer_confirmed=True),
+    )
     await replay.replay_task
 
     assert replay.replay_status == expected_status
@@ -714,3 +717,233 @@ def test_root_serves_static_single_page_workbench(client):
     assert "AI QA Agent Workbench" in root.text
     assert test_client.get("/static/app.js").status_code == 200
     assert test_client.get("/static/styles.css").status_code == 200
+
+
+def test_headed_replay_requires_developer_confirmation_and_enforces_egress_rules(
+    tmp_path: Path,
+):
+    captured: dict[str, Any] = {}
+
+    async def factory(*command: str, **kwargs: Any) -> FakeProcess:
+        captured["command"] = command
+        captured["env"] = dict(kwargs["env"])
+        return FakeProcess("1 passed\n")
+
+    service = make_service(tmp_path, factory)
+    previous = app_module.service
+    app_module.service = service
+    try:
+        with TestClient(app_module.app) as test_client:
+            run_id = create_run(test_client)
+            wait_for_run(test_client, run_id)
+
+            rejected = test_client.post(
+                f"/api/runs/{run_id}/replay",
+                json={"visible_browser": True, "developer_confirmed": False},
+            )
+            assert rejected.status_code == 403
+
+            approved = test_client.post(
+                f"/api/runs/{run_id}/replay",
+                json={"visible_browser": True, "developer_confirmed": True},
+            )
+            assert approved.status_code == 202
+            for _ in range(50):
+                if test_client.get(f"/api/runs/{run_id}").json()["replay_status"] == "PASS":
+                    break
+            assert captured["env"]["AI_QA_ALLOWED_DOMAINS"] == "www.saucedemo.com"
+            assert "MAP * ~NOTFOUND" in captured["env"]["AI_QA_HOST_RESOLVER_RULES"]
+            assert "EXCLUDE www.saucedemo.com" in captured["env"]["AI_QA_HOST_RESOLVER_RULES"]
+            assert captured["env"]["AI_QA_PROXY_PAC_URL"].startswith(
+                "data:application/x-ns-proxy-autoconfig;base64,"
+            )
+    finally:
+        app_module.service = previous
+
+
+def test_container_replay_fails_closed_without_docker_and_runs_isolated_when_available(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    service = make_service(tmp_path)
+    previous = app_module.service
+    app_module.service = service
+    try:
+        with TestClient(app_module.app) as test_client:
+            run_id = create_run(test_client)
+            wait_for_run(test_client, run_id)
+
+            monkeypatch.setattr(
+                service.container_runner,
+                "is_docker_available",
+                lambda: (False, "Docker daemon not running on Windows"),
+            )
+            unavailable = test_client.post(
+                f"/api/runs/{run_id}/replay",
+                json={"visible_browser": False, "execution_mode": "container"},
+            )
+            assert unavailable.status_code == 503
+            assert "Docker" in unavailable.json()["detail"]
+
+            captured: dict[str, Any] = {}
+
+            async def container_factory(*command: str, **kwargs: Any) -> FakeProcess:
+                captured["command"] = command
+                captured["env"] = dict(kwargs["env"])
+                return FakeProcess("1 passed\n")
+
+            service._subprocess_factory = container_factory
+            monkeypatch.setattr(
+                service.container_runner,
+                "is_docker_available",
+                lambda: (True, "27.0.0"),
+            )
+            accepted = test_client.post(
+                f"/api/runs/{run_id}/replay",
+                json={"visible_browser": False, "execution_mode": "container"},
+            )
+            assert accepted.status_code == 202
+            for _ in range(50):
+                if test_client.get(f"/api/runs/{run_id}").json()["replay_status"] == "PASS":
+                    break
+            assert captured["command"][:2] == ("docker", "run")
+            assert "--read-only" in captured["command"]
+            assert "OPENAI_API_KEY" not in captured["env"]
+    finally:
+        app_module.service = previous
+
+
+@pytest.mark.asyncio
+async def test_workbench_async_approval_lifecycle_and_cancellation_cleanup(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from src.models.action_log import (
+        AssertionRecord,
+        LocatorMetadata,
+        VerifiedActionStep,
+        WorkflowExecutionLog,
+    )
+    from datetime import datetime, timezone
+
+    class ApprovalOrchestratorStub:
+        def __init__(self, **kwargs: Any) -> None:
+            self.approval_callback = kwargs["approval_callback"]
+            self.action_logger = kwargs["action_logger"]
+            self.progress_callback = kwargs["progress_callback"]
+
+        async def run(self, workflow: Any) -> Any:
+            payload = {
+                "run_id": self.action_logger.execution_id,
+                "action_hash": "hash-delete-1",
+                "step_id": 1,
+                "command": "click",
+                "operation": "delete",
+                "risk_tier": "destructive_irreversible",
+                "target_label": "Delete order",
+                "page_url": workflow.start_url,
+                "expected_impact": "Delete order",
+            }
+            await self.progress_callback({"event": "approval_required", **payload})
+            decision = await self.approval_callback(payload)
+            locator = LocatorMetadata(
+                type="xpath",
+                value="//*[@id='delete-order']",
+                stability_score="HIGH",
+                rule_tier=3,
+            )
+            return WorkflowExecutionLog(
+                execution_id=self.action_logger.execution_id,
+                test_name=workflow.test_name,
+                status="COMPLETE" if decision["decision"] == "approved" else "NEED_HUMAN",
+                start_url=workflow.start_url,
+                steps=[
+                    VerifiedActionStep(
+                        step_id=1,
+                        snapshot_id="page_001",
+                        page_url=workflow.start_url,
+                        action="click",
+                        locator=locator,
+                        execution_status="success",
+                        verification_status="passed",
+                        timestamp=datetime.now(timezone.utc),
+                    )
+                ],
+                assertions=[
+                    AssertionRecord(
+                        step_id=1,
+                        cmd="assert_url",
+                        operator="contains",
+                        expected="/",
+                        actual=workflow.start_url,
+                        passed=True,
+                        page_url=workflow.start_url,
+                    )
+                ],
+                token_telemetry=TokenTelemetry(),
+            )
+
+    monkeypatch.setattr(web_service_module, "SeleniumMCPClient", lambda **kwargs: SimpleNamespace())
+    monkeypatch.setattr(web_service_module, "Orchestrator", ApprovalOrchestratorStub)
+    monkeypatch.setattr(
+        web_service_module.Validator,
+        "validate",
+        lambda self, ir, out: SimpleNamespace(collected=True),
+    )
+
+    service = WorkbenchService(project_root=tmp_path, approval_timeout_seconds=5.0)
+    run = service.create_run(RunCreateRequest(
+        start_url="https://www.saucedemo.com/",
+        steps=["Delete order"],
+    ))
+    for _ in range(50):
+        await asyncio.sleep(0.01)
+        if run.pending_approval is not None:
+            break
+    assert run.status == "WAITING_APPROVAL"
+    assert service.get_pending_approval(run.run_id)["pending_approval"]["action_hash"] == "hash-delete-1"
+
+    from src.web.schemas import ApprovalDecisionRequest
+
+    # Reject LLM self-approval
+    with pytest.raises(WorkbenchError) as llm_err:
+        service.submit_approval(
+            run.run_id,
+            ApprovalDecisionRequest(action_hash="hash-delete-1", decision="approved", approver_id="llm"),
+        )
+    assert llm_err.value.status_code == 403
+
+    # Reject mismatched hash
+    with pytest.raises(WorkbenchError) as hash_err:
+        service.submit_approval(
+            run.run_id,
+            ApprovalDecisionRequest(action_hash="wrong-hash", decision="approved", approver_id="qa@example.com"),
+        )
+    assert hash_err.value.status_code == 400
+
+    # Approve cleanly
+    submitted = service.submit_approval(
+        run.run_id,
+        ApprovalDecisionRequest(action_hash="hash-delete-1", decision="approved", approver_id="qa@example.com"),
+    )
+    assert submitted["decision"] == "approved"
+    await run.discovery_task
+    assert run.status == "COMPLETE"
+    assert run.pending_approval is None
+    assert run.approval_future is None
+
+    # Verify cancellation cleanup clears pending approval waiter
+    run2 = service.create_run(RunCreateRequest(
+        start_url="https://www.saucedemo.com/",
+        steps=["Delete order"],
+    ))
+    for _ in range(50):
+        await asyncio.sleep(0.01)
+        if run2.pending_approval is not None:
+            break
+    assert run2.approval_future is not None
+    run2.discovery_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await run2.discovery_task
+    assert run2.pending_approval is None
+    assert run2.approval_future is None

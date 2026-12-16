@@ -12,15 +12,19 @@ from config.settings import (
     load_settings,
 )
 from src.models.action_log import (
+    ApprovalRecord,
     AssertionRecord,
     LocatorMetadata,
+    ModelTransitionRecord,
     TokenTelemetry,
     VerifiedActionStep,
+    VisualRedactionRecord,
     WorkflowExecutionLog,
 )
-from src.models.ir import IRAssertion, IRStep, TestWorkflowIR
+from src.models.ir import ContextHop, IRAssertion, IRLocator, IRStep, TestWorkflowIR
 from src.models.llm_contract import LLMResponse
-from src.models.workflow import WorkflowInput
+from src.models.workflow import AllowedMutation, WorkflowInput
+from src.orchestration.vision_client import VisualFallbackHint
 
 
 def test_valid_workflow_input_contract():
@@ -259,3 +263,271 @@ def test_action_log_and_ir_contracts_validate():
 
     assert log.status == "COMPLETE"
     assert ir.steps[0].locator_ref == "submit_filter"
+
+
+@pytest.mark.parametrize(
+    "actions",
+    [
+        [{"cmd": "click", "id": 0}, {"cmd": "click", "id": 1}],
+        [{"cmd": "select", "id": 0, "value": "A"}, {"cmd": "select", "id": 1, "value": "B"}],
+        [{"cmd": "click", "id": 0}, {"cmd": "select", "id": 1, "value": "B"}],
+    ],
+)
+def test_llm_response_rejects_multiple_state_changing_actions_per_turn(actions):
+    with pytest.raises(ValidationError, match="At most one click or select"):
+        LLMResponse.model_validate({
+            "snapshot_id": "page_001",
+            "proposed_status": "CONTINUE",
+            "actions": actions,
+        })
+
+
+def test_action_log_accepts_model_transitions_and_reconciliation_outcome():
+    locator = LocatorMetadata(
+        type="xpath",
+        value="//*[@id='submit']",
+        stability_score="HIGH",
+        rule_tier=3,
+    )
+    step = VerifiedActionStep(
+        step_id=1,
+        snapshot_id="page_001",
+        page_url="https://staging.example.com/orders",
+        action="click",
+        locator=locator,
+        execution_status="success",
+        verification_status="passed",
+        retry_count=0,
+        timestamp=datetime.now(timezone.utc),
+        reconciliation_outcome="CONFIRMED_COMPLETED",
+    )
+    transition = ModelTransitionRecord(
+        turn=2,
+        from_model="primary-model",
+        to_model="fallback-model",
+        reason="HTTP 429 rate-limit retries exhausted",
+        http_status=429,
+        retry_count=3,
+        timestamp=datetime.now(timezone.utc),
+    )
+    log = WorkflowExecutionLog(
+        execution_id="exec_002",
+        test_name="verify_orders",
+        status="COMPLETE",
+        steps=[step],
+        model_transitions=[transition],
+    )
+
+    assert log.steps[0].reconciliation_outcome == "CONFIRMED_COMPLETED"
+    assert log.model_transitions[0].to_model == "fallback-model"
+
+
+def test_allowed_mutation_schema_and_frozen_approval_record():
+    workflow = WorkflowInput(
+        test_name="create_order",
+        start_url="https://staging.example.com/orders",
+        steps=["Create order"],
+        allowed_mutations=[
+            AllowedMutation(
+                operation="create",
+                resource_type="order",
+                permitted_scope="/orders",
+                approval_required=False,
+            )
+        ],
+    )
+    assert workflow.allowed_mutations[0].operation == "create"
+
+    with pytest.raises(ValidationError, match="raw secret templates"):
+        AllowedMutation(
+            operation="update",
+            resource_type="profile",
+            permitted_scope="{{SECRET}}",
+        )
+
+    approval = ApprovalRecord(
+        run_id="run_1",
+        action_hash="abc123",
+        approver_id="qa.engineer@example.com",
+        timestamp=datetime.now(timezone.utc),
+        decision="approved",
+        operation="delete",
+        risk_tier="destructive_irreversible",
+        target_label="Delete account",
+    )
+    with pytest.raises(ValidationError):
+        approval.decision = "rejected"  # type: ignore[misc]
+
+
+def test_context_hop_enforces_css_only_shadow_and_backward_compatibility():
+    # Backward compatibility: legacy IRLocator & VerifiedActionStep default context_chain=[]
+    flat_locator = IRLocator(
+        locator_ref="btn",
+        page="HomePage",
+        type="xpath",
+        value="//*[@id='btn']",
+    )
+    assert flat_locator.context_chain == []
+
+    # Reject XPath on shadow ContextHop
+    with pytest.raises(ValidationError, match="strategy='css'"):
+        ContextHop(type="shadow", locator="//custom-card", strategy="xpath")
+
+    # Reject XPath target locator when shadow hop is present
+    shadow_hop = ContextHop(type="shadow", locator="custom-card", strategy="css")
+    with pytest.raises(ValidationError, match="type='css'"):
+        IRLocator(
+            locator_ref="inner_btn",
+            page="HomePage",
+            type="xpath",
+            value="//button",
+            context_chain=[shadow_hop],
+        )
+
+    # Reject XPath iframe hop nested after a shadow hop
+    with pytest.raises(ValidationError, match="strategy='css'"):
+        IRLocator(
+            locator_ref="nested_btn",
+            page="HomePage",
+            type="css",
+            value="button.save",
+            context_chain=[
+                shadow_hop,
+                ContextHop(type="iframe", locator="//iframe", strategy="xpath"),
+            ],
+        )
+
+    # Valid nested iframe -> shadow -> css target
+    valid = IRLocator(
+        locator_ref="shadow_save",
+        page="HomePage",
+        type="css",
+        value="button.save",
+        context_chain=[
+            ContextHop(type="iframe", locator="iframe#checkout", strategy="css"),
+            shadow_hop,
+        ],
+    )
+    assert len(valid.context_chain) == 2
+
+
+def test_legacy_json_without_context_chain_deserializes_cleanly():
+    legacy_log_json = json.dumps({
+        "execution_id": "exec_legacy_001",
+        "test_name": "legacy_checkout",
+        "status": "COMPLETE",
+        "start_url": "https://staging.example.com/cart",
+        "steps": [
+            {
+                "step_id": 1,
+                "snapshot_id": "page_001",
+                "page_url": "https://staging.example.com/cart",
+                "action": "click",
+                "locator": {
+                    "type": "xpath",
+                    "value": "//*[@id='checkout']",
+                    "stability_score": "HIGH",
+                    "rule_tier": 3,
+                },
+                "execution_status": "success",
+                "verification_status": "passed",
+                "timestamp": "2026-01-01T00:00:00Z",
+            }
+        ],
+        "assertions": [
+            {
+                "step_id": 1,
+                "cmd": "assert_text",
+                "operator": "equals",
+                "expected": "Order Summary",
+                "actual": "Order Summary",
+                "passed": True,
+                "locator": {
+                    "type": "xpath",
+                    "value": "//h1",
+                    "stability_score": "MEDIUM",
+                    "rule_tier": 6,
+                },
+                "page_url": "https://staging.example.com/checkout",
+            }
+        ],
+    })
+    parsed_log = WorkflowExecutionLog.model_validate_json(legacy_log_json)
+    assert parsed_log.steps[0].context_chain == []
+    assert parsed_log.assertions[0].context_chain == []
+
+    legacy_ir_json = json.dumps({
+        "test_name": "legacy_checkout",
+        "start_url": "https://staging.example.com/cart",
+        "pages": ["CartPage"],
+        "components": [],
+        "steps": [
+            {
+                "step_id": 1,
+                "action": "click",
+                "page": "CartPage",
+                "locator_ref": "checkout_btn",
+            }
+        ],
+        "assertions": [
+            {
+                "step_id": 1,
+                "cmd": "assert_text",
+                "operator": "equals",
+                "expected": "Order Summary",
+                "page": "CartPage",
+                "locator_ref": "heading",
+            }
+        ],
+        "locators": [
+            {
+                "locator_ref": "checkout_btn",
+                "page": "CartPage",
+                "type": "xpath",
+                "value": "//*[@id='checkout']",
+            },
+            {
+                "locator_ref": "heading",
+                "page": "CartPage",
+                "type": "xpath",
+                "value": "//h1",
+            },
+        ],
+    })
+    parsed_ir = TestWorkflowIR.model_validate_json(legacy_ir_json)
+    assert parsed_ir.steps[0].context_chain == []
+    assert parsed_ir.assertions[0].context_chain == []
+    assert all(loc.context_chain == [] for loc in parsed_ir.locators)
+    assert parsed_log.visual_fallback_invocations == 0
+    assert parsed_log.visual_trigger_reasons == []
+    assert parsed_log.visual_redaction_outcomes == []
+
+
+def test_visual_redaction_telemetry_and_read_only_hint_contracts():
+    assert set(TokenTelemetry.model_fields.keys()) == {
+        "input_tokens",
+        "output_tokens",
+        "llm_calls",
+        "retry_tokens",
+    }
+    rec = VisualRedactionRecord(
+        turn=2,
+        trigger_reason="canvas_or_image_control_detected",
+        outcome="blocked_fail_closed",
+        blocked_reason="Cross-origin iframe visible on screen",
+        masked_region_count=0,
+        timestamp=datetime.now(timezone.utc),
+    )
+    with pytest.raises(ValidationError):
+        rec.outcome = "redacted_and_sent"  # type: ignore[misc]
+
+    hint = VisualFallbackHint(
+        target_description="Signature canvas area below billing summary",
+        matched_label="Sign here",
+        control_type="canvas",
+        confidence="MEDIUM",
+    )
+    assert hint.control_type == "canvas"
+
+    with pytest.raises(ValidationError, match="forbidden HTML, XPath, or template syntax"):
+        VisualFallbackHint(target_description="<html onclick='x'>Click //*[@id='x']")

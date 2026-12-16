@@ -8,6 +8,22 @@ ENV_NAME_PATTERN = re.compile(r"^[A-Z][A-Z0-9_]*$")
 SECRET_TEMPLATE_PATTERN = re.compile(r"\{\{[^{}]+\}\}")
 
 
+class AllowedMutation(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    operation: str = Field(min_length=1, max_length=64)
+    resource_type: str = Field(min_length=1, max_length=64)
+    permitted_scope: str = Field(default="*", min_length=1, max_length=256)
+    approval_required: bool = False
+
+    @field_validator("operation", "resource_type", "permitted_scope")
+    @classmethod
+    def reject_secret_templates_in_mutation(cls, value: str) -> str:
+        if SECRET_TEMPLATE_PATTERN.search(value):
+            raise ValueError("raw secret templates are not allowed")
+        return value.strip()
+
+
 class WorkflowInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -16,6 +32,7 @@ class WorkflowInput(BaseModel):
     steps: list[str] = Field(min_length=1)
     value_refs: list[str] = Field(default_factory=list)
     expected_assertions: list[str] = Field(default_factory=list)
+    allowed_mutations: list[AllowedMutation] = Field(default_factory=list)
 
     @field_validator("start_url")
     @classmethod
