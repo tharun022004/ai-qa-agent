@@ -1,6 +1,10 @@
+import re
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
 class ContextHop(BaseModel):
@@ -87,6 +91,35 @@ class IRLocator(BaseModel):
         return self
 
 
+class IRReusedFlow(BaseModel):
+    """Compile-time verified flow metadata binding (not executable Java substitution)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    flow_id: str = Field(min_length=1)
+    fqcn: str = Field(min_length=1)
+    module_root: str = ""
+    source_root: str = ""
+    method_name: str = Field(min_length=1)
+    signature: str = Field(min_length=1)
+    source_file: str = Field(min_length=1)
+    source_sha256: str
+    preconditions: list[str] = Field(default_factory=list)
+    inputs: list[str] = Field(default_factory=list)
+    postconditions: list[str] = Field(default_factory=list)
+    side_effects: list[str] = Field(default_factory=list)
+    required_auth_state: str = ""
+    binding_mode: Literal["compile_time_metadata"] = "compile_time_metadata"
+    executable: Literal[False] = False
+
+    @field_validator("source_sha256")
+    @classmethod
+    def check_source_sha256(cls, value: str) -> str:
+        if not isinstance(value, str) or not _SHA256_HEX_RE.fullmatch(value):
+            raise ValueError("source_sha256 must be a 64-character lowercase hex SHA-256 digest")
+        return value
+
+
 class TestWorkflowIR(BaseModel):
     model_config = ConfigDict(extra="forbid")
     __test__ = False
@@ -101,3 +134,4 @@ class TestWorkflowIR(BaseModel):
     steps: list[IRStep] = Field(default_factory=list)
     assertions: list[IRAssertion] = Field(default_factory=list)
     environment_secret_refs: list[str] = Field(default_factory=list)
+    reused_flows: list[IRReusedFlow] = Field(default_factory=list)

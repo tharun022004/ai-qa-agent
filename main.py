@@ -157,11 +157,17 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional retrieval query to run after indexing",
     )
     index_parser.add_argument("--top-k", type=int, default=5)
+    index_parser.add_argument(
+        "--seed-registry",
+        default=None,
+        help="Optional Flow Registry JSON path to auto-seed drafts and check source drift",
+    )
     index_parser.set_defaults(handler=_index_repo)
     return parser
 
 
 def _index_repo(args: argparse.Namespace) -> int:
+    from src.indexing.flow_registry import FlowRegistryManager
     from src.indexing.repo_indexer import RepoIndexer
     from src.indexing.repo_retriever import RepoRetriever
 
@@ -172,6 +178,13 @@ def _index_repo(args: argparse.Namespace) -> int:
         f"renamed={stats.files_renamed}, deleted={stats.files_deleted}, "
         f"unchanged={stats.files_unchanged}, errors={stats.files_errored})"
     )
+    if args.seed_registry:
+        report = FlowRegistryManager.seed_from_index(args.db, args.seed_registry)
+        print(
+            f"Seeded flow registry {report.registry_path} "
+            f"(added={report.drafts_added}, refreshed={report.drafts_refreshed}, "
+            f"verified_preserved={report.verified_preserved}, stale={report.verified_marked_stale})"
+        )
     if args.query:
         hits = RepoRetriever(args.db).search_methods(args.query, top_k=args.top_k)
         summary = RepoRetriever.format_prompt_candidates(hits)

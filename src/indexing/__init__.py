@@ -11,6 +11,18 @@ from .parser_base import (
     ParsedRelation,
 )
 from .java_parser import TreeSitterJavaParser
+from .flow_registry import (
+    FlowExtractedEvidence,
+    FlowMatchCriteria,
+    FlowMatchResult,
+    FlowRegistryDocument,
+    FlowRegistryEntry,
+    FlowRegistryError,
+    FlowRegistryManager,
+    FlowRegistryStore,
+    FlowSeedReport,
+    match_verified_flow,
+)
 from .repo_indexer import DEFAULT_IGNORE_DIRS, IndexStats, RepoIndexer, SCHEMA_VERSION
 from .repo_retriever import (
     ClassCandidateInfo,
@@ -27,6 +39,15 @@ __all__ = [
     "ClassGraphSummary",
     "ClassResolutionResult",
     "DEFAULT_IGNORE_DIRS",
+    "FlowExtractedEvidence",
+    "FlowMatchCriteria",
+    "FlowMatchResult",
+    "FlowRegistryDocument",
+    "FlowRegistryEntry",
+    "FlowRegistryError",
+    "FlowRegistryManager",
+    "FlowRegistryStore",
+    "FlowSeedReport",
     "IndexStats",
     "LanguageParser",
     "LayoutRole",
@@ -44,5 +65,6 @@ __all__ = [
     "RepoRetriever",
     "SCHEMA_VERSION",
     "TreeSitterJavaParser",
+    "match_verified_flow",
     "sanitize_fts5_query",
 ]
