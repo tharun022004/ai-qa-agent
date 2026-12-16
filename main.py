@@ -140,7 +140,43 @@ def build_parser() -> argparse.ArgumentParser:
     serve_parser.add_argument("--host", default="127.0.0.1")
     serve_parser.add_argument("--port", type=int, default=8080)
     serve_parser.set_defaults(handler=_serve)
+
+    index_parser = subparsers.add_parser(
+        "index",
+        help="Incrementally index a Java Selenium repository into SQLite FTS5",
+    )
+    index_parser.add_argument("repo_root", help="Path to target Java repository")
+    index_parser.add_argument(
+        "--db",
+        default="logs/repo_index.sqlite",
+        help="Path to SQLite index file",
+    )
+    index_parser.add_argument(
+        "--query",
+        default=None,
+        help="Optional retrieval query to run after indexing",
+    )
+    index_parser.add_argument("--top-k", type=int, default=5)
+    index_parser.set_defaults(handler=_index_repo)
     return parser
+
+
+def _index_repo(args: argparse.Namespace) -> int:
+    from src.indexing.repo_indexer import RepoIndexer
+    from src.indexing.repo_retriever import RepoRetriever
+
+    stats = RepoIndexer(args.repo_root, args.db).index()
+    print(
+        f"Indexed {stats.total_files_scanned} Java files into {stats.db_path} "
+        f"(added={stats.files_added}, updated={stats.files_updated}, "
+        f"renamed={stats.files_renamed}, deleted={stats.files_deleted}, "
+        f"unchanged={stats.files_unchanged}, errors={stats.files_errored})"
+    )
+    if args.query:
+        hits = RepoRetriever(args.db).search_methods(args.query, top_k=args.top_k)
+        summary = RepoRetriever.format_prompt_candidates(hits)
+        print(summary or "No matching methods found.")
+    return 0
 
 
 def _serve(args: argparse.Namespace) -> int:
