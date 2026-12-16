@@ -2,10 +2,15 @@
 
 ### 1. Executive Snapshot & Verified Git Metadata
 
-- **Repository Branch:** `feat/v4-0a-core-hardening`
+- **Repository Branch / Merge Commit:** Milestone 4.0a merged to `main` at `9242e0f` (`merge: Milestone 4.0a core hardening, 4-layer browser intelligence, and two-stage benchmarks (258 passed)`)
+- **Workstream 4 Commit SHA:** `c8b8980` (`feat(4.0a): workstream 4 two-stage benchmark harness, Stage A live fixtures, and zero-token replay audit`)
 - **Verified Code Baseline Commit SHA (Slices 1–4):** `02275086ed826e0084b6155525cdc345d9b06557`
-- **Merge-Base with `main`:** `56e4a72b3eb806091d6d508d9126e2a3154f4a85`
-- **Commit History (`56e4a72b3eb806091d6d508d9126e2a3154f4a85..02275086ed826e0084b6155525cdc345d9b06557`):**
+- **Merge-Base with pre-4.0a `main`:** `56e4a72b3eb806091d6d508d9126e2a3154f4a85`
+- **Commit History (`56e4a72b..9242e0f`):**
+  - `9242e0f` — `merge: Milestone 4.0a core hardening, 4-layer browser intelligence, and two-stage benchmarks (258 passed)`
+  - `c8b8980` — `feat(4.0a): workstream 4 two-stage benchmark harness, Stage A live fixtures, and zero-token replay audit`
+  - `da1e5cf` — `docs(4.0a): add Milestone 4.0a (Slices 1-4) implementation report`
+  - `06c6543` — `docs(4.0a): add Milestone 4.0a Slices 1-4 progress and technical status report`
   - `0227508` — `feat(4.0a): slice 4 gated read-only visual fallback, fail-closed PII redactor, and audit hardening`
   - `5e2dfa1` — `feat(4.0a): slice 3 multi-layer browser intelligence, ContextHop, capability matrix, and audit hardening`
   - `ad18b54` — `feat(4.0a): slice 2 security hardening, 5-tier auth matrix, approval gate, and 3-stage isolation`
@@ -13,17 +18,19 @@
   - `9a276eb` — `docs: add AGENTS.md and v4.1 plan pinned to baseline 56e4a72`
 
 - **Scope Status:**
-  - **Completed (Milestone 4.0a, Slices 1–4):**
+  - **Completed (Milestone 4.0a, Slices 1–4 + Workstream 4 Stage A):**
     - Slice 1: Workstream 1 (Deterministic Orchestration, Pinned-Model Fallback, Fill-Batch Eligibility, Modal-Scoped Snapshots, Structured Action Ledger, 3-State Business Reconciliation).
     - Slice 2: Workstream 3 (5-Tier Authorization Matrix, Indirect Prompt-Injection Defense, 6-Step Human Approval Gate, 3-Stage Security Boundary & Egress/Container Isolation).
     - Slice 3: Workstream 2 Layers 1–3 (DOM + Accessibility + `ContextHop` Traversal, CSS-only Shadow DOM, Bounded Virtualized Tables, `BrowserCapabilityMatrix`, Compiler `ContextHop` Generation).
     - Slice 4: Workstream 2 Layer 4 (Gated Read-Only Visual Fallback, Local Fail-Closed Pure-Python PNG PII Redactor, Visual Audit Telemetry).
-  - **Remaining in Milestone 4.0a:** Workstream 4 — Two-Stage Benchmark Harness (`tests/benchmark/`: Stage A deterministic local HTML/HTTP fixtures and Stage B Live Discovery vs. 0-Token Replay benchmark + scorecards) and operational resilience gate verification.
-  - **Deferred (Milestone 4.0b — Strictly Gated):** Incremental `tree-sitter-java` + SQLite FTS5 repository indexer (`repo_index.sqlite`), Verified Flow Registry (`config/flow_registry.json`), evidence-based locator deduplication, native Java Selenium compiler backend (`templates/java/`), and parser-aware `.patch` export.
+    - Workstream 4 (`c8b8980` / `9242e0f`): Two-Stage Benchmark Harness (`tests/benchmark/`), `StageAFixtureCluster` two-origin HTTP fixture suite, `ZeroTokenReplayAuditor` + subprocess zero-token audit plugin, and Stage A live headless Chrome + MCP verification (`6/6` Stage A scenarios passed per user-reported local live run).
+  - **Pending Stage B Execution:** Live LLM Discovery vs. 0-Token Replay runs against an interactive LLM endpoint (`tests/benchmark/runner.py`, `STAGE_B_SCENARIOS`).
+  - **Active Next Milestone (Milestone 4.0b — In Progress on `feat/v4-0b-java-repo-integration`):** Incremental `tree-sitter-java` + SQLite FTS5 repository indexer (`repo_index.sqlite`), Verified Flow Registry (`config/flow_registry.json`), evidence-based locator deduplication, native Java Selenium compiler backend (`templates/java/`), and parser-aware `.patch` export.
 - **Dependency & Protected-File Status:**
-  - Verified via `git diff 56e4a72b3eb806091d6d508d9126e2a3154f4a85..02275086ed826e0084b6155525cdc345d9b06557 -- config/settings.py config/locator_rules.json requirements.txt`: **empty diff (completely untouched)**. Zero new external Python or Node dependencies were added; all new PNG parsing/redaction and HTTP/container controls use Python standard library modules (`struct`, `zlib`, `math`, `ipaddress`, `hashlib`, `urllib`).
-- **Latest Local Verification Status (User-Reported, Pinned to Verified Code Baseline `02275086ed826e0084b6155525cdc345d9b06557`):**
-  - Unit & non-integration suite (`pytest -m "not integration" -v`): **`246 passed, 2 deselected`** *(user-reported; pytest was not re-run during this read-only audit)*.
+  - Verified via `git diff 56e4a72b..9242e0f -- config/settings.py config/locator_rules.json requirements.txt`: **empty diff (completely untouched)** throughout all of Milestone 4.0a. Zero new external Python or Node dependencies were added in 4.0a; all PNG parsing/redaction, multi-port benchmark HTTP servers, and zero-token/container controls use Python standard library modules (`struct`, `zlib`, `math`, `ipaddress`, `hashlib`, `http.server`, `urllib`).
+- **Milestone 4.0a Completion Verification Status (User-Reported at Merge Commit `9242e0f`):**
+  - Full Milestone 4.0a regression & Stage A live suite: **`258 passed`** recorded on merge commit `9242e0f` (user-reported local run including Stage A live fixtures and `test_benchmark_harness.py` unit tests).
+  - Slices 1–4 pre-merge unit/E2E baseline (`0227508`, `pytest -m "not integration" -v`): **`246 passed, 2 deselected`** *(user-reported)*.
   - JavaScript syntax (`node --check src\browser\dom_distiller.js`): **clean** *(user-reported)*.
   - Diff hygiene (`git diff --check`): **clean** *(user-reported)*.
 
@@ -162,22 +169,30 @@
   - [tests/unit/test_models.py](../tests/unit/test_models.py): `test_visual_redaction_telemetry_and_read_only_hint_contracts`.
   - [tests/unit/test_governance_and_orchestrator.py](../tests/unit/test_governance_and_orchestrator.py): `test_orchestrator_layer4_gated_visual_fallback_redacts_pii_and_keeps_model_pinned`, `test_orchestrator_layer4_triggers_a_b_d_and_secret_non_leakage`, `test_orchestrator_layer4_fail_closed_on_missing_adapter_dpr_mismatch_and_vision_error`, `test_orchestrator_layer4_delimiter_neutralization_policy_gating_and_vision_none`.
 
+#### Workstream 4 — Two-Stage Benchmark Harness & Stage A Live Fixtures (`c8b8980` / `9242e0f`)
+- **Objective & Plan Alignment:** Satisfies **Milestone 4.0a Workstream 4** (Stage A real-Chrome fixture verification and Stage B Live Discovery vs. 0-Token Replay benchmark harness with zero-token auditing).
+- **Key Modules, Classes & Functions Added/Modified:**
+  - [tests/benchmark/fixtures_server.py](../tests/benchmark/fixtures_server.py): `StageAFixtureCluster` runs two stdlib HTTP fixture servers on separate ports (enforcing true two-origin cross-origin iframe isolation with guaranteed `shutdown()` + `server_close()` cleanup) and deterministic endpoints (`/shadow-nested`, `/cross-origin`, `/cross-origin-in-shadow`, `/virtualized`, `/a11y-widgets`, `/canvas-pii`, `/search-filter`, `/checkout`, `/prompt-injection`).
+  - [tests/benchmark/zero_token_audit.py](../tests/benchmark/zero_token_audit.py): `ZeroTokenReplayAuditor`, `is_llm_or_external_url()`, and subprocess `run_compiled_suite_with_zero_token_audit()` verify zero `OpenAICompatibleLLMClient.propose`, `OpenAICompatibleVisionClient.analyze`, and external/LLM `urllib.request.urlopen` calls while ignoring ChromeDriver and local-fixture loopback traffic (`verified_zero_token=True`).
+  - [tests/benchmark/evaluator.py](../tests/benchmark/evaluator.py), [tests/benchmark/models.py](../tests/benchmark/models.py), [tests/benchmark/scenarios.py](../tests/benchmark/scenarios.py), [tests/benchmark/runner.py](../tests/benchmark/runner.py): separated Stage B scorecards (`Scorecard1Discovery`, `Scorecard2Replay`, `Scorecard3Security`), Wilson 95% CIs, `classify_failure()` (`infrastructure`/`application`/`agent`), exact Git SHA pinning via `git rev-parse HEAD`, and `evaluate_capability_matrix()`.
+  - [tests/benchmark/test_stage_a_live_fixtures.py](../tests/benchmark/test_stage_a_live_fixtures.py), [tests/unit/test_benchmark_harness.py](../tests/unit/test_benchmark_harness.py), and [pytest.ini](../pytest.ini): 4 live Stage A Chrome/MCP tests covering all 6 `STAGE_A_SCENARIOS` + 6 unit tests covering harness invariants.
+
 ---
 
 ### 4. `BrowserCapabilityMatrix` Truthfulness Table
 
-All 8 capabilities from [src/browser/capability_matrix.py](../src/browser/capability_matrix.py) under default evaluation (`live_*_verified=False`, `visual_redaction_configured=True`):
+All 8 capabilities from [src/browser/capability_matrix.py](../src/browser/capability_matrix.py) under default evaluation (`live_*_verified=False`, `visual_redaction_configured=True`) vs. post-Stage-A live Chrome evaluation (user-reported at `9242e0f`):
 
-| Capability | Current Default Status | Implemented Runtime vs. Compiled Support | Verification Basis | Explicit Architectural Limits |
+| Capability | Default → Post-Stage-A Status | Implemented Runtime vs. Compiled Support | Verification Basis | Explicit Architectural Limits |
 |---|---|---|---|---|
-| `open_shadow_dom` | `partially_supported` *(becomes `supported` only when `live_open_shadow_verified=True`)* | **Runtime:** `dom_distiller.js` (`buildCssLocator` + recursive `shadowRoot` traversal); MCP `resolveInContext` JS hop traversal.<br>**Compiled:** `page_object.j2` / `component.j2` sequential `host.shadow_root.find_element(By.CSS_SELECTOR, ...)`. | Unit tests with mocked browser adapters, `LocatorEngine` CSS validation, and AST/runtime template tests. **Live browser pending.** | Strict **CSS-only** selectors inside Shadow DOM; XPath is rejected by `ContextHop` and `validate_context_chain_locators()`. |
-| `closed_shadow_dom` | `unsupported` *(remains `unsupported` regardless of live flags)* | **Runtime:** Heuristically flags visible empty custom-element (`tag` containing `-`) hosts lacking `.shadowRoot` in `closed_shadow_hosts`.<br>**Compiled:** None (never fabricates locators). | Unit tests verifying heuristic flagging, `CapabilityMatrix` output, and fail-closed `NEED_HUMAN` escalation. | Closed shadow roots are inaccessible to DOM/WebDriver `shadowRoot` APIs; traversal is unsupported by W3C WebDriver and blocks Layer 4 screenshots (`uninspectable_regions`). |
-| `same_origin_iframe` | `partially_supported` *(becomes `supported` when `live_same_origin_iframe_verified=True`)* | **Runtime:** `dom_distiller.js` recurses `node.contentDocument`; MCP `frame` tool switches with `finally: switch_to_default_content()`.<br>**Compiled:** `EC.frame_to_be_available_and_switch_to_it` with `finally: switch_to.default_content()`. | Unit tests with mocked MCP `frame` calls and 4 failure-path cleanup tests; compiled runtime stub tests. **Live browser pending.** | Recursion depth capped at 6 context hops in `dom_distiller.js`. |
-| `cross_origin_iframe` | `partially_supported` *(stays `partially_supported` even when `live_cross_origin_iframe_verified=True`)* | **Runtime:** `extract_dom_snapshot()` iterates up to 5 top/parent-reachable `cross_origin_iframes`, switches driver frame, distills independently, and resets `default_content()`.<br>**Compiled:** `switch_to.frame` + `default_content()` cleanup. | Unit tests with mocked MCP `frame` switching and `inside_shadow` skip verification. **Live browser pending.** | Subject to browser cross-origin restrictions; cross-origin iframes nested inside Shadow DOM (`inside_shadow=True`) are skipped at MCP runtime; triggers fail-closed block in Layer 4 PII redactor. |
-| `nested_iframe_shadow_dom` | `partially_supported` *(becomes `supported` when `live_nested_chain_verified=True`)* | **Runtime:** Typed `ContextHop` chain splitting (`_split_iframe_prefix` driver-frame prefix + JS `resolveInContext` remaining hops).<br>**Compiled:** `_enter_context()` / `_with_context()` tracking `current_root` and `in_shadow`. | Unit tests with mocked adapters, `IRLocator` validation, and compiled AST/stub runtime tests. **Live browser pending.** | An `iframe` hop nested after a `shadow` hop requires `strategy="css"`; if that inner iframe is cross-origin, MCP JS traversal stops with an explicit error. |
-| `accessibility_inspection` | `partially_supported` *(becomes `supported` when `live_accessibility_verified=True`)* | **Runtime:** `read_accessibility_tree()` reads MCP `accessibility://current` resource when advertised, otherwise uses `js_fallback` (`getRole`, `getLabel`, `getAccessibilityDetails` in `dom_distiller.js`).<br>**Compiled:** N/A (discovery-time enrichment). | Unit tests covering both `mcp_resource` (`accessibility://current`) and `js_fallback` enrichment paths. **Live browser pending.** | Depends on MCP server exposing `accessibility://current`; otherwise relies on DOM/ARIA JS fallback. |
-| `virtualized_tables` | `partially_supported` *(stays `partially_supported` even when `live_virtualized_verified=True`)* | **Runtime:** `detectVirtualizedContainers()` + `discover_virtualized_rows()` bounded by `max_rendered_rows`, `max_scroll_iterations`, `max_duration_seconds`, stagnation, and scroll bottom.<br>**Compiled:** Not emitted as a special template construct. | Unit tests mocking `execute_script` batches for bounding, early stop, bottom reached, and recycled-node rows. **Live browser pending.** | Top-level `document.querySelector` only (no nested/in-frame/in-shadow containers); off-screen unrendered rows require scrolling; without `aria-rowindex`/`data-row-index`/`data-row-id`/`data-key`, falls back to `heuristic_text` (`identity_reliable=False`). |
-| `canvas_controls` | `partially_supported` *(becomes `supported` when `live_canvas_visual_verified=True` and `visual_redaction_configured=True`; `unsupported` if `visual_redaction_configured=False`)* | **Runtime:** `collectVisualControls()` + gated Layer 4 `PIIScreenshotRedactor` + read-only `OpenAICompatibleVisionClient`.<br>**Compiled:** Advisory hint only; requires resolvable DOM/context target to compile steps. | Pure-Python PNG redactor unit tests, vision HTTP mock tests, and orchestrator Layer 4 unit tests. **Live browser pending.** | Fails closed to `NEED_HUMAN` on uninspectable surfaces, missing extractor/in-memory capture, DPR mismatch, or PNG format violation; cannot infer arbitrary canvas-drawn PII lacking DOM semantics. |
+| `open_shadow_dom` | `partially_supported` → **`supported`** *(promoted in Stage A live run)* | **Runtime:** `dom_distiller.js` (`buildCssLocator` + recursive `shadowRoot` traversal); MCP `resolveInContext` JS hop traversal.<br>**Compiled:** `page_object.j2` / `component.j2` sequential `host.shadow_root.find_element(By.CSS_SELECTOR, ...)`. | Mocked adapter unit tests + **Stage A live Chrome (`STAGE_A_01`) & `verified_zero_token=True` subprocess replay** *(user-reported at `9242e0f`)*. | Strict **CSS-only** selectors inside Shadow DOM; XPath is rejected by `ContextHop` and `validate_context_chain_locators()`. |
+| `closed_shadow_dom` | `unsupported` → **`unsupported`** *(unchanged)* | **Runtime:** Heuristically flags visible empty custom-element (`tag` containing `-`) hosts lacking `.shadowRoot` in `closed_shadow_hosts`.<br>**Compiled:** None (never fabricates locators). | Unit tests + **Stage A live Chrome (`STAGE_A_02`, `closed_shadow_detected=True`)** confirming heuristic flagging without fabricated locators. | Closed shadow roots are inaccessible to DOM/WebDriver `shadowRoot` APIs; traversal is unsupported by W3C WebDriver and blocks Layer 4 screenshots (`uninspectable_regions`). |
+| `same_origin_iframe` | `partially_supported` → **`supported`** *(promoted in Stage A live run)* | **Runtime:** `dom_distiller.js` recurses `node.contentDocument`; MCP `frame` tool switches with `finally: switch_to_default_content()`.<br>**Compiled:** `EC.frame_to_be_available_and_switch_to_it` with `finally: switch_to.default_content()`. | Mocked MCP `frame` unit tests + **Stage A live Chrome (`STAGE_A_01`) & 0-token replay** *(user-reported at `9242e0f`)*. | Recursion depth capped at 6 context hops in `dom_distiller.js`. |
+| `cross_origin_iframe` | `partially_supported` → **`partially_supported`** *(policy cap; live verified)* | **Runtime:** `extract_dom_snapshot()` iterates up to 5 top/parent-reachable `cross_origin_iframes`, switches driver frame, distills independently, and resets `default_content()`.<br>**Compiled:** `switch_to.frame` + `default_content()` cleanup. | Mocked MCP `frame` tests + **Stage A two-port live Chrome (`STAGE_A_03`) & 0-token replay** *(user-reported at `9242e0f`)*. | Subject to browser cross-origin restrictions; cross-origin iframes nested inside Shadow DOM (`inside_shadow=True`) are skipped at MCP runtime; triggers fail-closed block in Layer 4 PII redactor. |
+| `nested_iframe_shadow_dom` | `partially_supported` → **`supported`** *(promoted in Stage A live run)* | **Runtime:** Typed `ContextHop` chain splitting (`_split_iframe_prefix` driver-frame prefix + JS `resolveInContext` remaining hops).<br>**Compiled:** `_enter_context()` / `_with_context()` tracking `current_root` and `in_shadow`. | Unit tests + **Stage A live Chrome (`STAGE_A_01`: `iframe->shadow` and `shadow->iframe`) & 0-token replay** *(user-reported at `9242e0f`)*. | An `iframe` hop nested after a `shadow` hop requires `strategy="css"`; if that inner iframe is cross-origin, MCP JS traversal stops with an explicit error. |
+| `accessibility_inspection` | `partially_supported` → **`supported`** *(promoted in Stage A live run via `js_fallback`)* | **Runtime:** `read_accessibility_tree()` reads MCP `accessibility://current` resource when advertised, otherwise uses `js_fallback` (`getRole`, `getLabel`, `getAccessibilityDetails` in `dom_distiller.js`).<br>**Compiled:** N/A (discovery-time enrichment). | Unit tests + **Stage A live Chrome (`STAGE_A_05` ARIA combobox/listbox & modal scoping)** *(user-reported at `9242e0f`)*. | Depends on MCP server exposing `accessibility://current`; otherwise relies on DOM/ARIA JS fallback. |
+| `virtualized_tables` | `partially_supported` → **`partially_supported`** *(policy cap; live verified)* | **Runtime:** `detectVirtualizedContainers()` + `discover_virtualized_rows()` bounded by `max_rendered_rows`, `max_scroll_iterations`, `max_duration_seconds`, stagnation, and scroll bottom.<br>**Compiled:** Not emitted as a special template construct. | Mocked `execute_script` tests + **Stage A live Chrome (`STAGE_A_04`: `stable_id` vs `heuristic_text`)** *(user-reported at `9242e0f`)*. | Top-level `document.querySelector` only (no nested/in-frame/in-shadow containers); off-screen unrendered rows require scrolling; without `aria-rowindex`/`data-row-index`/`data-row-id`/`data-key`, falls back to `heuristic_text` (`identity_reliable=False`). |
+| `canvas_controls` | `partially_supported` → **`partially_supported`** *(honestly unpromoted after Stage A fail-closed screenshot)* | **Runtime:** `collectVisualControls()` + gated Layer 4 `PIIScreenshotRedactor` + read-only `OpenAICompatibleVisionClient`.<br>**Compiled:** Advisory hint only; requires resolvable DOM/context target to compile steps. | Pure-Python PNG redactor unit tests + **Stage A live Chrome (`STAGE_A_06`)**: `collectVisualControls()` & `extractSensitiveRegions()` succeeded, while `capture_in_memory_screenshot_bytes()` raised `PIIRedactionBlockedError` on `@angiejones/mcp-selenium@0.2.3`. | Fails closed to `NEED_HUMAN` on uninspectable surfaces, missing extractor/in-memory capture (`take_screenshot`), DPR mismatch, or PNG format violation; cannot infer arbitrary canvas-drawn PII lacking DOM semantics. |
 
 ---
 
@@ -185,9 +200,10 @@ All 8 capabilities from [src/browser/capability_matrix.py](../src/browser/capabi
 
 | Verification Bucket | Proven / Checked Scope | Specific Evidence & Boundaries |
 |---|---|---|
-| **Verified by Automated Unit & E2E Tests** *(246 passed, 2 deselected — user-reported against verified code baseline `0227508`)* | - Pydantic contracts (`LLMResponse`, `WorkflowInput`, `AllowedMutation`, `ApprovalRecord`, `ContextHop`, `VisualRedactionRecord`, `VisualFallbackHint`, `WorkflowExecutionLog`, `TestWorkflowIR`).<br>- Orchestrator turn loop, fill-batch auto-split, 3-state reconciliation, 5-tier authorization matrix, indirect prompt-injection blocking, 6-step approval verification, Layer 4 trigger/budget/redaction/marker-neutralization flows.<br>- `OpenAICompatibleLLMClient` & `OpenAICompatibleVisionClient` HTTP `429`/`Retry-After`/fallback/redaction behavior.<br>- `PIIScreenshotRedactor` PNG decode/unfilter/mask/re-encode & fail-closed guards.<br>- `SeleniumMCPClient` schema validation, `ContextHop` orchestration, `finally` frame resets, virtualized bounding, in-memory screenshot path rejection.<br>- `IRBuilder` / `Compiler` / `Validator` AST allowlist, Stage 2 Docker/PAC/host-resolver rules, and compiled Page Object/Component execution against stubbed WebDriver.<br>- `WorkbenchService` / FastAPI endpoints, SSE events, async approval wait/timeout/cancellation, secret redaction, process-tree cleanup, and `developer_confirmed` gating. | **Mocking boundary:** Browser interactions, MCP stdio/session calls, Selenium WebDriver in compiled runtime tests, Docker CLI subprocesses, and LLM/Vision HTTP calls (`urlopen`) are mocked/stubbed in unit tests. Integration tests (`-m integration`) were deselected (`2 deselected`). |
-| **Verified by Static Code Inspection / Syntax Checks** | - `src/browser/dom_distiller.js` valid JavaScript syntax (`node --check src\browser\dom_distiller.js` — user-reported + verified via `test_dom_distiller_javascript_syntax`).<br>- `git diff --check` clean (user-reported).<br>- `config/settings.py`, `config/locator_rules.json`, `requirements.txt` confirmed untouched via `git diff <merge-base>..0227508`.<br>- Exact symbol names, invariants, defaults, and capability matrix statuses verified by direct file inspection in this session. | Confirms syntactic validity, protected-file immutability, and code-level invariant wiring; does not exercise live Chrome DOM APIs or real external servers. |
-| **Not Yet Verified in Live Runtime** | - Real Chrome execution of `dom_distiller.js` across open/closed Shadow DOM, same-origin/cross-origin iframes, virtualized tables, and opaque overlays.<br>- Real Selenium MCP `take_screenshot` behavior when `outputPath` is omitted (`output_path=None`).<br>- Real Chrome `extractSensitiveRegions()` DPR/coordinate alignment on Windows 11 display scaling (`dpr != 1`).<br>- Live multimodal vision endpoint calls via `OpenAICompatibleVisionClient`.<br>- Live Stage A deterministic fixture runs and Stage B Live Discovery vs. 0-Token Replay benchmark scorecards (`tests/benchmark/`). | Pending **Workstream 4** benchmark harness and live Chrome integration runs. |
+| **Verified by Automated Unit & E2E Tests** *(258 passed across Milestone 4.0a merge `9242e0f`; 246 passed at `0227508`)* | - Pydantic contracts (`LLMResponse`, `WorkflowInput`, `AllowedMutation`, `ApprovalRecord`, `ContextHop`, `VisualRedactionRecord`, `VisualFallbackHint`, `WorkflowExecutionLog`, `TestWorkflowIR`).<br>- Orchestrator turn loop, fill-batch auto-split, 3-state reconciliation, 5-tier authorization matrix, indirect prompt-injection blocking, 6-step approval verification, Layer 4 trigger/budget/redaction/marker-neutralization flows.<br>- `OpenAICompatibleLLMClient` & `OpenAICompatibleVisionClient` HTTP `429`/fallback/redaction behavior.<br>- `PIIScreenshotRedactor` PNG decode/unfilter/mask/re-encode & fail-closed guards.<br>- `SeleniumMCPClient` schema validation, `ContextHop` orchestration, `finally` frame resets, virtualized bounding, in-memory screenshot path rejection.<br>- `IRBuilder` / `Compiler` / `Validator` AST allowlist, Stage 2 Docker/PAC/host-resolver rules, and compiled Page Object/Component execution against stubbed WebDriver.<br>- `WorkbenchService` / FastAPI endpoints, SSE events, async approval wait/timeout/cancellation, secret redaction, process-tree cleanup, and `developer_confirmed` gating.<br>- Workstream 4 `test_benchmark_harness.py` (6 unit tests for `StageAFixtureCluster`, loopback URL filtering, `ZeroTokenReplayAuditor`, subprocess plugin, matrix promotion rules, scorecards). | **Mocking boundary:** Browser interactions, MCP stdio/session calls, Selenium WebDriver in unit tests, Docker CLI subprocesses, and LLM/Vision HTTP calls (`urlopen`) are mocked/stubbed in non-integration unit tests. |
+| **Verified in Stage A Live Headless Chrome & Subprocess Replay** *(user-reported at `9242e0f`: 6/6 scenarios passed)* | - Live Chrome execution of `dom_distiller.js` against local two-port fixture server (`StageAFixtureCluster`): open Shadow DOM & `iframe->shadow` / `shadow->iframe` (`STAGE_A_01`), closed Shadow DOM detection (`STAGE_A_02`), two-port cross-origin iframe switching + `default_content()` cleanup + skipping `inside_shadow` cross-origin iframes (`STAGE_A_03`), bounded virtualized table scrolling (`STAGE_A_04`), ARIA widgets + visible modal scoping (`STAGE_A_05`), and `<canvas>`/`extractSensitiveRegions()` detection (`STAGE_A_06`).<br>- Subprocess 0-token compiled replay via `run_compiled_suite_with_zero_token_audit()` with `verified_zero_token=True`.<br>- Observed empirically that `@angiejones/mcp-selenium@0.2.3` `take_screenshot` triggers fail-closed `PIIRedactionBlockedError` in `capture_in_memory_screenshot_bytes()`, keeping `live_canvas_visual_verified=False`. | Exercised in real headless Chrome + MCP on local HTTP fixtures outside sandbox; live Stage A tests are marked `@pytest.mark.integration` and require unrestricted local Node/Chrome. |
+| **Verified by Static Code Inspection / Syntax Checks** | - `src/browser/dom_distiller.js` valid JavaScript syntax (`node --check src\browser\dom_distiller.js` + `test_dom_distiller_javascript_syntax`).<br>- `git diff --check` clean.<br>- `config/settings.py`, `config/locator_rules.json`, `requirements.txt` confirmed untouched via `git diff 56e4a72b..9242e0f`. | Confirms syntactic validity, protected-file immutability, and code-level invariant wiring. |
+| **Not Yet Verified in Live Runtime** | - Live multimodal vision endpoint calls via `OpenAICompatibleVisionClient` + live Layer 4 `PIIScreenshotRedactor` execution with a screenshot provider supporting `output_path=None`.<br>- Live **Stage B** interactive LLM discovery vs. 0-token replay benchmark scorecard runs (`STAGE_B_SCENARIOS` in `tests/benchmark/runner.py`). | Pending Stage B live LLM benchmark run and/or MCP screenshot server upgrade. |
 
 ---
 
@@ -208,77 +224,30 @@ All 8 capabilities from [src/browser/capability_matrix.py](../src/browser/capabi
 
 ### 7. Repository Change Summary (`git diff --stat`)
 
-Exact diff summary for `56e4a72b3eb806091d6d508d9126e2a3154f4a85..02275086ed826e0084b6155525cdc345d9b06557`:
+Exact merge diff summary (`56e4a72b3eb806091d6d508d9126e2a3154f4a85..9242e0f` — **56 files changed, 13,183 insertions, 271 deletions**, combining Slices 1–4 `0227508` and Workstream 4 `c8b8980`):
 
-```text
- AGENTS.md                                      |   29 +
- docs/ai_qa_agent_v4_1_implementation_plan.md   |  342 +++++
- src/browser/__init__.py                        |   16 +
- src/browser/capability_matrix.py               |  161 +++
- src/browser/dom_distiller.js                   |  924 +++++++++++++-
- src/browser/locator_engine.py                  |  108 ++
- src/browser/mcp_client.py                      |  590 ++++++++-
- src/browser/pii_redactor.py                    |  341 +++++
- src/browser/snapshot_manager.py                |  132 +-
- src/compiler/compiler.py                       |   10 +-
- src/compiler/ir_builder.py                     |   30 +-
- src/compiler/validator.py                      |  207 +++
- src/execution/__init__.py                      |    4 +
- src/execution/action_logger.py                 |   86 ++
- src/execution/policy_engine.py                 |  485 +++++++-
- src/execution/retry_manager.py                 |   76 ++
- src/execution/verifier.py                      |  241 +++-
- src/models/__init__.py                         |   13 +-
- src/models/action_log.py                       |   68 +-
- src/models/ir.py                               |   44 +-
- src/models/llm_contract.py                     |   11 +
- src/models/workflow.py                         |   17 +
- src/orchestration/__init__.py                  |    3 +
- src/orchestration/history_manager.py           |  143 +++
- src/orchestration/llm_client.py                |   72 +-
- src/orchestration/orchestrator.py              | 1111 ++++++++++++++++-
- src/orchestration/vision_client.py             |  175 +++
- src/web/app.py                                 |   14 +
- src/web/schemas.py                             |   13 +
- src/web/service.py                             |  174 ++-
- src/web/static/app.js                          |   63 +-
- src/web/static/index.html                      |   13 +
- templates/component.j2                         |  186 ++-
- templates/conftest.j2                          |    6 +
- templates/page_object.j2                       |  186 ++-
- tests/unit/test_browser_intelligence.py        |  211 +++-
- tests/unit/test_compiler_and_validator.py      |  385 +++++-
- tests/unit/test_governance_and_orchestrator.py | 1591 ++++++++++++++++++++++++
- tests/unit/test_llm_client.py                  |  108 ++
- tests/unit/test_mcp_client.py                  |  566 +++++++++
- tests/unit/test_models.py                      |  276 +++-
- tests/unit/test_pii_redactor.py                |  311 +++++
- tests/unit/test_vision_client.py               |  196 +++
- tests/unit/test_web_workbench.py               |  237 +++-
- 44 files changed, 9704 insertions(+), 271 deletions(-)
-```
-
-**Newly Created Files (`A` in `git diff --name-status` across baseline + Slices 1–4):**
-- [AGENTS.md](../AGENTS.md) *(baseline commit `9a276eb`)*
-- [docs/ai_qa_agent_v4_1_implementation_plan.md](./ai_qa_agent_v4_1_implementation_plan.md) *(baseline commit `9a276eb`)*
-- [src/orchestration/history_manager.py](../src/orchestration/history_manager.py) *(Slice 1)*
-- [src/browser/capability_matrix.py](../src/browser/capability_matrix.py) *(Slice 3)*
-- [src/browser/pii_redactor.py](../src/browser/pii_redactor.py) *(Slice 4)*
-- [src/orchestration/vision_client.py](../src/orchestration/vision_client.py) *(Slice 4)*
-- [tests/unit/test_pii_redactor.py](../tests/unit/test_pii_redactor.py) *(Slice 4)*
-- [tests/unit/test_vision_client.py](../tests/unit/test_vision_client.py) *(Slice 4)*
+- Slice 1–4 created files: `AGENTS.md`, `docs/ai_qa_agent_v4_1_implementation_plan.md`, `src/orchestration/history_manager.py`, `src/browser/capability_matrix.py`, `src/browser/pii_redactor.py`, `src/orchestration/vision_client.py`, `tests/unit/test_pii_redactor.py`, `tests/unit/test_vision_client.py`.
+- **Additional files merged in `c8b8980` / `9242e0f` (Workstream 4):**
+  - `pytest.ini` *(added `benchmark` marker)*
+  - [tests/benchmark/__init__.py](../tests/benchmark/__init__.py)
+  - [tests/benchmark/models.py](../tests/benchmark/models.py) *(227 lines)*
+  - [tests/benchmark/scenarios.py](../tests/benchmark/scenarios.py) *(206 lines)*
+  - [tests/benchmark/fixtures_server.py](../tests/benchmark/fixtures_server.py) *(631 lines)*
+  - [tests/benchmark/zero_token_audit.py](../tests/benchmark/zero_token_audit.py) *(345 lines)*
+  - [tests/benchmark/evaluator.py](../tests/benchmark/evaluator.py) *(446 lines)*
+  - [tests/benchmark/runner.py](../tests/benchmark/runner.py) *(371 lines)*
+  - [tests/benchmark/test_stage_a_live_fixtures.py](../tests/benchmark/test_stage_a_live_fixtures.py) *(409 lines)*
+  - [tests/unit/test_benchmark_harness.py](../tests/unit/test_benchmark_harness.py) *(354 lines)*
+  - [docs/milestone_4_0a_progress_report.md](./milestone_4_0a_progress_report.md)
+  - [docs/implementation_report_milestone_4_0a_slices_1_to_4.md](./implementation_report_milestone_4_0a_slices_1_to_4.md)
 
 ---
 
 ### 8. Next Steps Roadmap
 
-1. **Immediate Next Step — Milestone 4.0a Workstream 4 (Two-Stage Benchmark Harness & Operational Resilience):**
-   - **Stage A — Local Deterministic HTML/HTTP Fixtures (`tests/benchmark/`):** Exercise real headless/headed Chrome + Selenium MCP against controlled local test pages covering Layers 1–4 (open Shadow DOM, closed Shadow DOM fail-closed, same-origin/cross-origin iframes, virtualized tables, `<canvas>` + PII redaction, modal scoping, multi-page forms, session expiry, and 0-token compiled replay). Verify real MCP `take_screenshot` in-memory behavior and `extractSensitiveRegions()` DPR scaling on Windows 11.
-   - **Stage B — Live Discovery vs. 0-Token Replay Benchmark:** Produce separated Scorecards 1, 2, and 3 (Task/First-Attempt/Recovery Success Rates, 20× Replay Reproducibility, and **0 observed** False Completion / Unauthorized Mutation release gates) plus comparative Cost-per-Successful-Workflow telemetry, all pinned to the verified Git SHA.
-   - **Milestone 4.0a Gate Sign-Off:** Review Stage A/B empirical results and operational resilience (crash/cookie/process-tree cleanup + end-to-end observability traces) before lifting the Milestone 4.0b gate.
-
-2. **After Gate Sign-Off — Milestone 4.0b (Java Repository Integration):**
-   - Incremental `tree-sitter-java` + SQLite FTS5 repository indexer (`repo_index.sqlite`) and acceptance test suite (`tests/unit/test_repo_indexer.py`).
-   - Auto-seeded, human-verified Flow Registry (`config/flow_registry.json`) — Tier 1 compile-time reuse first.
-   - Four-layer evidence-based locator deduplication (`src/compiler/ir_builder.py` + `dom_distiller.js`).
-   - Native Java Selenium compiler backend (`templates/java/`, `src/compiler/java_backend.py`) adapted to inspected repository conventions and parser-aware unified `.patch` export (`src/compiler/patcher.py`) with SHA drift checks.
+1. **Completed Milestone 4.0a Stage A Sign-Off (`9242e0f`):** Workstream 4 Stage A live Chrome fixtures passed (`6/6` scenarios) and Milestone 4.0a merged to `main` (`9242e0f`). Live **Stage B** interactive LLM runs (`STAGE_B_SCENARIOS`) remain available via `tests/benchmark/runner.py` when an approved LLM endpoint is attached.
+2. **Active Milestone — Milestone 4.0b (Java Repository Integration on `feat/v4-0b-java-repo-integration`):**
+   - **Slice 1 (Completed):** Incremental `tree-sitter-java` + SQLite FTS5 repository indexer (`repo_index.sqlite`) and acceptance test suite ([tests/unit/test_repo_indexer.py](../tests/unit/test_repo_indexer.py)).
+   - **Slice 2 (Completed):** Auto-seeded, human-verified Flow Registry ([config/flow_registry.json](../config/flow_registry.json)) — Tier 1 compile-time reuse and strict audit provenance ([tests/unit/test_flow_registry.py](../tests/unit/test_flow_registry.py)).
+   - **Slice 3 (Planned):** Four-layer evidence-based locator deduplication (`src/compiler/ir_builder.py` + `dom_distiller.js`).
+   - **Slice 4 (Planned):** Native Java Selenium compiler backend (`templates/java/`, `src/compiler/java_backend.py`) adapted to inspected repository conventions and parser-aware unified `.patch` export (`src/compiler/patcher.py`) with SHA drift checks.
